@@ -1,27 +1,20 @@
-import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "swedish_historical_sources.py"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-
-def load_tools_class():
-    spec = importlib.util.spec_from_file_location(
-        "swedish_historical_sources", MODULE_PATH
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.Tools
+from swedish_historical_sources import Tools
 
 
 class CitationFilterTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        Tools = load_tools_class()
         self.tools = Tools()
         self.tools.valves.cache_dir = self.tmp.name
         self.ledger = Path(self.tmp.name) / "citations.jsonl"

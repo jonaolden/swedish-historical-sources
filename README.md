@@ -17,6 +17,35 @@ The module is pure Python standard library (Pydantic is optional, used for the
 `Valves` model when available) and is designed to stay small enough for a
 low-memory host.
 
+## Project layout
+
+The source is modular for development, then bundled into one file for
+Open WebUI (which stores and executes a tool as a single Python source string):
+
+```text
+swedish_historical_sources/
+  common.py           # Valves, shared HTTP/cache/text/link helpers (CommonMixin)
+  litteraturbanken.py # LB search, downloads, images, authority (LitteraturbankenMixin)
+  kb.py               # KB Digitalt search/content/images (KBMixin)
+  riksarkivet.py      # Riksarkivet search/transcriptions/images (RiksarkivetMixin)
+  citations.py        # Source-tagged ledger + exclude_cited filtering (CitationMixin)
+  tools.py            # Orchestration: class Tools combines the mixins
+  __init__.py         # Exports Tools
+build.py              # Bundles the package into a standalone Open WebUI file
+dist/
+  swedish_historical_sources.py  # Generated single-file tool, compatible with Open WebUI
+tests/
+  test_citation_filter.py
+  test_modular_bundle.py
+```
+
+Open WebUI calls `exec()` on the tool content and expects a top-level `Tools`
+class; it cannot import sibling package files from the tool store. `build.py`
+therefore strips relative imports, collects standard-library imports and
+concatenates the modules in dependency order. The generated `dist` file keeps
+the same `Tools` class (inheriting the public async methods from the mixins),
+so Open WebUI's spec generation and tool calls work unchanged.
+
 ## Methods
 
 Public methods on `Tools`:
@@ -102,18 +131,28 @@ personal research data and do not commit it to git.
 
 ## Installing in Open WebUI
 
-The tool is stored in Open WebUI's tool table (in this deployment
-`/app/backend/data/webui.db`, tool ID `litteraturbanken`). Update the tool's
-`content` with `swedish_historical_sources.py`, regenerate function specs from
+Run `python3 build.py` first, then deploy the generated
+`dist/swedish_historical_sources.py` (do not paste the package files or edit
+the dist file directly). The tool is stored in Open WebUI's tool table (in
+this deployment `/app/backend/data/webui.db`, tool ID `litteraturbanken`).
+Update the tool's `content` with the dist file, regenerate function specs from
 `Tools`, update the tool metadata/name/description, and restart Open WebUI.
 Existing chats may cache old specs; use a new chat or refresh the browser.
+
+For local development, the package can be imported directly:
+
+```python
+from swedish_historical_sources import Tools
+```
 
 ## Development
 
 ```bash
-python3 -m py_compile swedish_historical_sources.py
+python3 build.py
+python3 -m py_compile build.py swedish_historical_sources/*.py tests/*.py
 python3 -m unittest discover -s tests -v
 ```
 
-The unit tests use synthetic citation ledgers and do not require network
-access.
+`tests/test_modular_bundle.py` checks that `dist/swedish_historical_sources.py`
+is up to date and exposes the same 21 async public methods as the package. The
+unit tests use synthetic citation ledgers and do not require network access.
