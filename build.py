@@ -29,6 +29,11 @@ MODULE_ORDER = [
     "litteraturbanken.py",
     "riksarkivet.py",
     "citations.py",
+    "authority.py",
+    "ksamsok.py",
+    "isof.py",
+    "riksdagen.py",
+    "sprakbanken.py",
     "tools.py",
 ]
 

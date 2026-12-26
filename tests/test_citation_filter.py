@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 import tempfile
@@ -207,6 +208,153 @@ class CitationFilterTests(unittest.TestCase):
         keep, _, removed = self.tools._ra_filter_cited_result(item, idx)
         self.assertFalse(keep)
         self.assertEqual(len(removed), 1)
+
+    def test_dismissed_status_topic_scoping_and_duplicate_prevention(self):
+        r1 = asyncio.run(self.tools.record_citation(
+            "dark-abc", "quoted text", page="3", source="kb",
+            source_url="https://digitalt.kb.se/dark-abc/part/1/page/3",
+            title="Test", topic="projA",
+        ))
+        self.assertTrue(r1.get("ok"))
+        self.assertFalse(r1.get("duplicate"))
+        self.assertEqual(r1["recorded"]["status"], "cited")
+        self.assertEqual(r1["recorded"]["topic"], "projA")
+
+        r_dup = asyncio.run(self.tools.record_citation(
+            "dark-abc", "  quoted text  ", page="3", source="kb",
+            source_url="https://digitalt.kb.se/dark-abc/part/1/page/3",
+            title="Test", topic="projB",
+        ))
+        self.assertTrue(r_dup.get("ok"))
+        self.assertTrue(r_dup.get("duplicate"))
+
+        r2 = asyncio.run(self.tools.record_citation(
+            "dark-abc", "namesake page", page="4", source="kb",
+            source_url="https://digitalt.kb.se/dark-abc/part/1/page/4",
+            title="Test", status="dismissed", topic="projA",
+        ))
+        self.assertTrue(r2.get("ok"))
+        self.assertEqual(r2["recorded"]["status"], "dismissed")
+
+        r3 = asyncio.run(self.tools.record_citation(
+            "dark-def", "other project", page="1", source="kb",
+            source_url="https://digitalt.kb.se/dark-def/part/1/page/1",
+            title="Other", topic="projB", reference_code="REF-1",
+        ))
+        self.assertTrue(r3.get("ok"))
+        self.assertEqual(r3["recorded"]["reference_code"], "REF-1")
+
+        r_bad = asyncio.run(self.tools.record_citation(
+            "dark-def", "x", page="2", source="kb", status="bogus",
+        ))
+        self.assertFalse(r_bad.get("ok"))
+
+        lines = [ln for ln in self.ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 3)
+
+        idx_a = self.tools._cited_index(topic="projA")
+        self.assertEqual(idx_a["entries"], 2)
+        self.assertIn("dark-abc|1|3", idx_a["kb"])
+        self.assertIn("dark-abc|1|4", idx_a["kb"])
+        idx_a_cited_only = self.tools._cited_index(topic="projA", include_dismissed=False)
+        self.assertEqual(idx_a_cited_only["entries"], 1)
+        self.assertIn("dark-abc|1|3", idx_a_cited_only["kb"])
+        self.assertNotIn("dark-abc|1|4", idx_a_cited_only["kb"])
+        idx_b = self.tools._cited_index(topic="projB")
+        self.assertEqual(idx_b["entries"], 1)
+        self.assertIn("dark-def|1|1", idx_b["kb"])
+
+        listed = asyncio.run(self.tools.list_citations())
+        self.assertEqual([r["quote"] for r in listed["citations"]], ["quoted text", "other project"])
+        all_listed = asyncio.run(self.tools.list_citations(status="all"))
+        self.assertEqual(all_listed["count"], 3)
+        dismissed = asyncio.run(self.tools.list_citations(status="dismissed"))
+        self.assertEqual([r["quote"] for r in dismissed["citations"]], ["namesake page"])
+
+    def test_export_citations_formats_exclude_dismissed_and_scope_topic(self):
+        asyncio.run(self.tools.record_citation(
+            "dark-abc", "verified quote", page="3", source="kb",
+            source_url="https://digitalt.kb.se/dark-abc/part/1/page/3",
+            title="Test", topic="projA", reference_code="REF-A",
+        ))
+        asyncio.run(self.tools.record_citation(
+            "dark-abc", "dead end", page="4", source="kb",
+            source_url="https://digitalt.kb.se/dark-abc/part/1/page/4",
+            title="Test", status="dismissed", topic="projA",
+        ))
+        asyncio.run(self.tools.record_citation(
+            "dark-def", "other quote", page="1", source="kb",
+            source_url="https://digitalt.kb.se/dark-def/part/1/page/1",
+            title="Other", topic="projB",
+        ))
+        md = asyncio.run(self.tools.export_citations(fmt="markdown", topic="projA"))
+        self.assertTrue(md["ok"])
+        self.assertEqual(md["count"], 1)
+        self.assertIn("verified quote", md["content"])
+        self.assertIn("REF-A", md["content"])
+        self.assertNotIn("dead end", md["content"])
+        self.assertNotIn("other quote", md["content"])
+        bib = asyncio.run(self.tools.export_citations(fmt="bibtex"))
+        self.assertEqual(bib["count"], 2)
+        self.assertIn("@misc{", bib["content"])
+        csl = asyncio.run(self.tools.export_citations(fmt="csl", topic="projB"))
+        self.assertEqual(csl["count"], 1)
+        self.assertEqual(csl["items"][0]["title"], "Other")
+        self.assertEqual(csl["items"][0]["archive"], "kb")
+        bad = asyncio.run(self.tools.export_citations(fmt="ris"))
+        self.assertFalse(bad["ok"])
+
+    def test_dismissed_pages_excluded_from_search_but_not_cited_only(self):
+        self.write_ledger(
+            [
+                {
+                    "source": "litteraturbanken",
+                    "work_id": "lb1",
+                    "page": "5",
+                    "quote": "known dead end",
+                    "status": "dismissed",
+                    "topic": "projA",
+                    "page_url": "https://litteraturbanken.se/forfattare/A/titlar/T/sida/5/etext",
+                }
+            ]
+        )
+        payload = {
+            "hits": 1,
+            "data": [
+                {
+                    "source": {
+                        "lbworkid": "lb1",
+                        "title": "Test",
+                        "shorttitle": "Test",
+                        "mediatype": "etext",
+                        "url": "https://litteraturbanken.se/forfattare/A/titlar/T/sida/1/etext",
+                    },
+                    "highlight": [
+                        {"match": [{"word": "Oldenburg", "attrs": {"n": "5"}}]}
+                    ],
+                }
+            ],
+        }
+
+        async def fake_api(method, path, params=None, body=None):
+            return {"ok": True, "status": 200, "data": payload}
+
+        self.tools._aapi_json = fake_api
+        filtered = asyncio.run(self.tools.search("Oldenburg", exclude_cited=True))
+        self.assertTrue(filtered.get("ok"), filtered)
+        self.assertEqual(filtered["returned"], 0)
+        self.assertEqual(filtered["excluded_cited"], 1)
+        unfiltered = asyncio.run(self.tools.search("Oldenburg", exclude_cited=False))
+        self.assertEqual(unfiltered["returned"], 1)
+        # Topic scoping: a different project does not hide the page.
+        other_topic = asyncio.run(self.tools.search(
+            "Oldenburg", exclude_cited=True, topic="projB",
+        ))
+        self.assertEqual(other_topic["returned"], 1)
+        same_topic = asyncio.run(self.tools.search(
+            "Oldenburg", exclude_cited=True, topic="projA",
+        ))
+        self.assertEqual(same_topic["returned"], 0)
 
 
 if __name__ == "__main__":

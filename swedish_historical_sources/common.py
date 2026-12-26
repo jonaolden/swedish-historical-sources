@@ -1,22 +1,35 @@
 """Swedish historical source retrieval toolkit for OpenWebUI.
 
-One tool with clearly namespaced methods for three sources:
+One tool with clearly namespaced methods for Swedish historical sources:
 
-  * Litteraturbanken (existing methods): search(), query_string(),
+  * Litteraturbanken: search(), query_string(), search_by_date(),
     get_work_info(), fetch_work(), read_cached(), local_search(),
     get_page_image(), resolve_person(), get_author()
   * KB Digitalt / data.kb.se: kb_search(), kb_search_content(),
     kb_get_page_image() for digitized literature, newspapers, manuscripts,
     maps, portraits and other collections
-  * Riksarkivet: ra_search(), ra_get_page_image() for archive metadata,
-    AI-transcribed handwritten documents and IIIF page images
+  * Riksarkivet: ra_search(), ra_get_page_image(), ra_get_page_text() for
+    archive metadata, AI-transcribed handwritten documents, ALTO full-page
+    transcriptions and IIIF page images
+  * K-samsök / SOCH: ksamsok_search() for museum collections, historical
+    photographs, buildings and cultural heritage objects
+  * ISOF: isof_search() for Ortnamnsregistret place-name index cards and
+    Sägenkartan folklore records
+  * Riksdagen: riksdagen_search() for parliamentary protocols, motions,
+    propositions and inquiries
+  * Språkbanken: lexicon_lookup() for historical dictionaries (Karp) and
+    historical corpora (Korp), with SAOB link-outs
+  * Cross-archive authority lookup via resolve_person() (LB + Libris XL +
+    Wikidata) and federated search_all()
 
 KB and Riksarkivet results include source='kb' or source='riksarkivet',
 clickable page_url/markdown_link fields, and the citation ledger records a
-source tag so references from different APIs are not confused.  The three
-search methods (search, kb_search, ra_search) accept optional
-exclude_cited=True to omit page-level results already recorded in the whole
-citation ledger (all chats), so later searches surface new pages.
+source tag so references from different APIs are not confused.  The search
+methods accept optional exclude_cited=True to omit page-level results already
+recorded in the whole citation ledger (all chats), so later searches surface
+new pages.  record_citation() also supports status='dismissed' (known dead
+ends) and topic scoping, and export_citations() exports the verified
+bibliography as Markdown, BibTeX or CSL-JSON.
 
 Litteraturbanken API and download details that matter in practice:
   * GET /api/opds/download/<lbworkid>.epub on litteraturbanken.se returns a
@@ -38,15 +51,21 @@ Shared configuration and helpers for HTTP, cache access and common formatting.
 
 from __future__ import annotations
 
+import asyncio
+import email.utils
+import hashlib
 import http.client
 import json
 import os
 import re
+import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from html import unescape
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
     from pydantic import BaseModel
@@ -57,6 +76,10 @@ try:
         cache_dir: str = "/app/backend/data/lb_cache" if os.path.isdir("/app/backend/data") else os.path.abspath("lb_cache")
         timeout_s: int = 120
         user_agent: str = "lb-research-tool/2.0"
+        max_cache_mb: int = 500
+        ra_min_interval_s: float = 1.05
+        default_min_interval_s: float = 0.20
+        max_retries: int = 2
 except Exception:  # pydantic not available
     class Valves:  # type: ignore
         base_url = "https://red.litteraturbanken.se/api"
@@ -64,6 +87,22 @@ except Exception:  # pydantic not available
         cache_dir = "/app/backend/data/lb_cache" if os.path.isdir("/app/backend/data") else os.path.abspath("lb_cache")
         timeout_s = 120
         user_agent = "lb-research-tool/2.0"
+        max_cache_mb = 500
+        ra_min_interval_s = 1.05
+        default_min_interval_s = 0.20
+        max_retries = 2
+
+
+# Pre-1906 Swedish orthographic variants for historical search expansion.
+_SWE_ORTHO_RULES: List[Tuple[str, str]] = [
+    (r"(?<=[aeiouyåäö])v(?=[aeiouyåäö])", "fv"),  # över -> öfver, brev -> bref
+    (r"v\b", "f"),                                # brev -> bref, blev -> blef
+    (r"\bv(?=[aeiouyåäö])", "hv"),                # vad -> hvad, vit -> hvit
+    (r"t\b", "dt"),                               # gott -> godt, rött -> rödt
+    (r"\bkv", "qv"),                              # kvarn -> qvarn
+    (r"ck", "k"),                                 # tryck -> tryk
+    (r"ä", "e"),                                  # där -> der, häst -> hest
+]
 
 
 class CommonMixin:
@@ -113,6 +152,10 @@ class CommonMixin:
                 pass
             try:
                 out["ctype"] = exc.headers.get("Content-Type", "") if exc.headers else ""
+            except Exception:
+                pass
+            try:
+                out["headers"] = dict(exc.headers) if exc.headers else {}
             except Exception:
                 pass
             return out
@@ -166,10 +209,141 @@ class CommonMixin:
                     "preview": r["data"][:200].decode("utf-8", "replace")}
         return {"ok": True, "status": r["status"], "data": payload}
 
+    # non-blocking async HTTP with per-host politeness and retry/backoff
+    def _host_lock(self, url: str) -> asyncio.Lock:
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        locks = getattr(self, "_host_locks", None)
+        if locks is None:
+            locks = self._host_locks = {}
+        if host not in locks:
+            locks[host] = asyncio.Lock()
+        return locks[host]
+
+    def _host_interval(self, host: str) -> float:
+        if "riksarkivet.se" in host:
+            return float(getattr(self.valves, "ra_min_interval_s", 1.05))
+        return float(getattr(self.valves, "default_min_interval_s", 0.20))
+
+    @staticmethod
+    def _retry_after_seconds(value: Any) -> Optional[float]:
+        if value is None:
+            return None
+        s = str(value).strip()
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(s)
+            if dt is not None:
+                return dt.timestamp() - time.time()
+        except Exception:
+            pass
+        return None
+
+    async def _afetch(
+        self, method: str, url: str, body: Optional[bytes] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        interval = self._host_interval(host)
+        retries = int(getattr(self.valves, "max_retries", 2))
+        last_map = getattr(self, "_host_last_req", None)
+        if last_map is None:
+            last_map = self._host_last_req = {}
+
+        r: Dict[str, Any] = {"status": 0, "data": b"", "error": "request not sent"}
+        async with self._host_lock(url):
+            for attempt in range(retries + 1):
+                wait = interval - (time.monotonic() - last_map.get(host, 0.0))
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                r = await asyncio.to_thread(self._fetch, method, url, body, headers)
+                last_map[host] = time.monotonic()
+                if r.get("status") not in (429, 503) or attempt >= retries:
+                    return r
+                ra_hdr = None
+                hdrs = r.get("headers") or {}
+                for key, val in hdrs.items():
+                    if str(key).lower() == "retry-after":
+                        ra_hdr = val
+                        break
+                delay = 1.5 * (2 ** attempt)
+                parsed = self._retry_after_seconds(ra_hdr)
+                if parsed is not None:
+                    delay = min(15.0, max(0.0, parsed))
+                await asyncio.sleep(delay)
+        return r
+
+    @staticmethod
+    def _params_url(url: str, params: Optional[Dict[str, Any]]) -> str:
+        if not params:
+            return url
+        pairs: List[Tuple[str, str]] = []
+        for k, v in params.items():
+            if v is None:
+                continue
+            vals = v if isinstance(v, (list, tuple)) else [v]
+            for item in vals:
+                if item is not None:
+                    pairs.append((k, CommonMixin._qval(item)))
+        if pairs:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(pairs)
+        return url
+
+    async def _aapi_json(
+        self, method: str, path: str, params: Optional[Dict[str, Any]] = None,
+        body: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        url = self._api_url(path, params)
+        data = None
+        headers: Dict[str, str] = {}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        r = await self._afetch(method, url, body=data, headers=headers)
+        if r["status"] == 0:
+            return {"ok": False, "error": r["error"],
+                    "hint": "No outbound network to the Litteraturbanken API, or timeout."}
+        if not 200 <= r["status"] < 300:
+            detail = r["data"][:600].decode("utf-8", "replace")
+            return {"ok": False, "status": r["status"], "url": url, "error": detail}
+        try:
+            payload = json.loads(r["data"].decode("utf-8", "replace"))
+        except Exception as exc:
+            return {"ok": False, "status": r["status"],
+                    "error": f"non-JSON response: {exc}",
+                    "preview": r["data"][:200].decode("utf-8", "replace")}
+        return {"ok": True, "status": r["status"], "data": payload}
+
+    async def _ahttp_json(
+        self, url: str, params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """GET JSON from a non-LB source; KB requires Accept: application/json."""
+        url = self._params_url(url, params)
+        r = await self._afetch("GET", url, headers={"Accept": "application/json"})
+        if r["status"] == 0:
+            return {"ok": False, "url": url,
+                    "error": r["error"] or "network error or timeout"}
+        if not 200 <= r["status"] < 300:
+            return {"ok": False, "status": r["status"], "url": url,
+                    "error": r["data"][:600].decode("utf-8", "replace")}
+        try:
+            payload = json.loads((r["data"] or b"").decode("utf-8", "replace"))
+        except Exception as exc:
+            return {"ok": False, "status": r["status"], "url": url,
+                    "error": f"non-JSON response: {exc}",
+                    "preview": (r["data"] or b"")[:200].decode("utf-8", "replace")}
+        return {"ok": True, "status": r["status"], "url": url, "data": payload}
+
     def _subroot(self, source: str, *subs: str) -> str:
         d = os.path.join(self._root(), source)
         for sub in subs:
-            os.makedirs(os.path.join(d, sub), exist_ok=True)
+            d = os.path.join(d, sub)
+            os.makedirs(d, exist_ok=True)
+        os.makedirs(d, exist_ok=True)
         return d
 
     def _http_json(
@@ -202,13 +376,171 @@ class CommonMixin:
                     "preview": (r["data"] or b"")[:200].decode("utf-8", "replace")}
         return {"ok": True, "status": r["status"], "url": url, "data": payload}
 
+    # cache hygiene
+    @staticmethod
+    def _safe_id(value: str, fallback: str = "item") -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "").strip()).strip("._")
+        return cleaned[:120] or fallback
+
+    def _prune_image_cache(self) -> None:
+        limit_bytes = int(getattr(self.valves, "max_cache_mb", 500)) * 1024 * 1024
+        if limit_bytes <= 0:
+            return
+        root = self._root()
+        img_dirs = [
+            os.path.join(root, "pages"),
+            os.path.join(root, "kb", "pages"),
+            os.path.join(root, "ra", "pages"),
+        ]
+        files: List[Tuple[float, int, str]] = []
+        total = 0
+        for d in img_dirs:
+            if not os.path.isdir(d):
+                continue
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    total += st.st_size
+                    files.append((st.st_mtime, st.st_size, p))
+        if total <= limit_bytes:
+            return
+        files.sort()  # oldest mtime first
+        target = int(limit_bytes * 0.85)
+        for _, sz, p in files:
+            if total <= target:
+                break
+            try:
+                os.remove(p)
+                total -= sz
+            except OSError:
+                pass
+
+    # text folding / spelling helpers shared by all sources
+    @staticmethod
+    def _fold(s: str, mode: str = "diacritics") -> str:
+        """Normalise for matching (none / diacritics / aggressive)."""
+        t = s.replace("\u017f", "s").replace("\u00df", "ss")
+        t = t.replace("\u00e6", "ae").replace("\u00c6", "ae")
+        t = t.replace("\u0153", "oe").replace("\u0152", "oe")
+        t = t.replace("\u00f8", "o").replace("\u00d8", "o")
+        if mode == "none":
+            return t.casefold()
+        if mode == "diacritics":
+            t = (t.replace("\u00e5", "\u0001a").replace("\u00c5", "\u0001a")
+                  .replace("\u00e4", "\u0001e").replace("\u00c4", "\u0001e")
+                  .replace("\u00f6", "\u0001o").replace("\u00d6", "\u0001o"))
+        t = unicodedata.normalize("NFKD", t)
+        t = "".join(ch for ch in t if not unicodedata.combining(ch))
+        if mode == "diacritics":
+            t = (t.replace("\u0001a", "\u00e5").replace("\u0001e", "\u00e4")
+                  .replace("\u0001o", "\u00f6"))
+        return t.casefold()
+
+    @staticmethod
+    def _lev(a: str, b: str, maxd: int) -> int:
+        if a == b:
+            return 0
+        if abs(len(a) - len(b)) > maxd:
+            return maxd + 1
+        prev = list(range(len(b) + 1))
+        for i, ca in enumerate(a, 1):
+            cur = [i]
+            best = i
+            for j, cb in enumerate(b, 1):
+                cost = 0 if ca == cb else 1
+                v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+                cur.append(v)
+                if v < best:
+                    best = v
+            if best > maxd:
+                return maxd + 1
+            prev = cur
+        return prev[-1]
+
+    @classmethod
+    def _expand_swedish_spelling(cls, term: str, max_variants: int = 6) -> List[str]:
+        base = (term or "").strip()
+        if not base or " " in base or len(base) < 3:
+            return [base] if base else []
+        variants = [base]
+        low = base.lower()
+        for pat, repl in _SWE_ORTHO_RULES:
+            cand = re.sub(pat, repl, low)
+            if cand != low and cand not in variants:
+                variants.append(cand)
+            if len(variants) >= max_variants:
+                break
+        return variants
+
+    def _expand_query_for_search(self, q: str, enabled: bool) -> Tuple[str, Optional[str]]:
+        """Return (query_to_send, expanded_query_or_None)."""
+        s = (q or "").strip()
+        if not enabled or not s:
+            return s, None
+        if re.search(r'[\s"()]', s) or re.search(r"\b(?:AND|OR|NOT)\b", s):
+            return s, None
+        variants = self._expand_swedish_spelling(s)
+        if len(variants) <= 1:
+            return s, None
+        expanded = "(" + " OR ".join(variants) + ")"
+        return expanded, expanded
+
+    # shared IIIF region parsing
+    @staticmethod
+    def _iiif_region(
+        region: Optional[Union[str, List[int], Tuple[int, ...]]],
+        padding: int = 120,
+        canvas_w: Optional[int] = None,
+        canvas_h: Optional[int] = None,
+    ) -> Tuple[str, str]:
+        """Return (iiif_region_segment, cache_suffix)."""
+        if not region:
+            return "full", ""
+        pad = max(0, min(1000, int(padding or 0)))
+        if isinstance(region, str):
+            s = region.strip()
+            if s.lower() == "full":
+                return "full", ""
+            if s.lower().startswith("pct:"):
+                return s, "-r" + hashlib.sha1(s.encode()).hexdigest()[:8]
+            nums = [int(x) for x in re.findall(r"\d+", s)]
+            if len(nums) != 4:
+                return "full", ""
+            x, y, w, h = nums
+        elif isinstance(region, (list, tuple)) and len(region) == 4:
+            # Support [ulx, uly, lrx, lry] directly from Riksarkivet highlights
+            ulx, uly, lrx, lry = [int(v) for v in region]
+            x, y = min(ulx, lrx), min(uly, lry)
+            w, h = abs(lrx - ulx), abs(lry - uly)
+        else:
+            return "full", ""
+
+        x = max(0, x - pad)
+        y = max(0, y - pad)
+        w = w + 2 * pad
+        h = h + 2 * pad
+        if canvas_w:
+            w = min(w, max(1, int(canvas_w) - x))
+        if canvas_h:
+            h = min(h, max(1, int(canvas_h) - y))
+        seg = f"{x},{y},{w},{h}"
+        return seg, "-r" + hashlib.sha1(seg.encode()).hexdigest()[:8]
+
     @staticmethod
     def _marked_text(value: Any) -> str:
-        """Convert API <em> highlight tags to Markdown **bold**."""
+        """Convert API highlight tags to Markdown **bold**."""
         if not isinstance(value, str):
             return ""
-        s = re.sub(r"(?i)<em[^>]*>", "**", value)
-        s = re.sub(r"(?i)</em>", "**", s)
+        s = value
+        if re.search(r"(?i)<span[^>]*highlight", s):
+            s = re.sub(r"(?i)<span[^>]*highlight[^>]*>", "<em>", s)
+            s = re.sub(r"(?i)</span>", "</em>", s)
+        s = re.sub(r"(?i)<(?:em|mark|strong)[^>]*>", "**", s)
+        s = re.sub(r"(?i)</(?:em|mark|strong)>", "**", s)
         s = re.sub(r"(?s)<[^>]+>", " ", s)
         s = re.sub(r"\s+", " ", unescape(s)).strip()
         return s

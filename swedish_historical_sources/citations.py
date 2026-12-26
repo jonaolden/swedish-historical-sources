@@ -129,13 +129,21 @@ class CitationMixin:
             return base + "_" + pid
         return pid.lstrip("_") or None
 
-    def _cited_index(self) -> Dict[str, Any]:
+    def _cited_index(
+        self, topic: Optional[str] = None, include_dismissed: bool = True,
+    ) -> Dict[str, Any]:
         idx: Dict[str, Any] = {
             "lb": set(),
             "kb": set(),
             "kb_unknown_part": set(),
             "ra_pages": set(),
             "ra_urls": set(),
+            "generic_keys": {
+                "alvin": set(),
+                "isof": set(),
+                "ksamsok": set(),
+                "riksdagen": set(),
+            },
             "entries": 0,
         }
         path = os.path.join(self._root(), "citations.jsonl")
@@ -152,6 +160,13 @@ class CitationMixin:
                     except Exception:
                         continue
                     if not isinstance(rec, dict):
+                        continue
+                    if topic is not None and rec.get("topic") != topic:
+                        continue
+                    status = str(rec.get("status") or "cited").strip().lower()
+                    if status not in ("cited", "dismissed"):
+                        continue
+                    if status == "dismissed" and not include_dismissed:
                         continue
                     idx["entries"] += 1
                     source = str(rec.get("source") or "litteraturbanken").strip().lower()
@@ -183,9 +198,34 @@ class CitationMixin:
                             norm = self._norm_match_url(page_url)
                             if norm:
                                 idx["ra_urls"].add(norm)
+                    else:
+                        keys = idx["generic_keys"].setdefault(source, set())
+                        wid_s = str(wid or "").strip()
+                        if wid_s:
+                            keys.add(f"{wid_s}|{page or ''}")
+                        if isinstance(page_url, str) and page_url.strip():
+                            norm = self._norm_match_url(page_url)
+                            if norm:
+                                keys.add(norm)
         except Exception:
             return idx
         return idx
+
+    def _generic_is_cited(
+        self, idx: Dict[str, Any], source: str,
+        work_id: Any = None, page: Any = None, page_url: Any = None,
+    ) -> bool:
+        keys = (idx.get("generic_keys") or {}).get(str(source or "").strip().lower())
+        if not keys:
+            return False
+        wid = str(work_id or "").strip()
+        if wid and f"{wid}|{page or ''}" in keys:
+            return True
+        if isinstance(page_url, str) and page_url.strip():
+            norm = self._norm_match_url(page_url)
+            if norm and norm in keys:
+                return True
+        return False
 
     @staticmethod
     def _kb_is_cited(idx: Dict[str, Any], key: Optional[str]) -> bool:
@@ -262,19 +302,59 @@ class CitationMixin:
         note: Optional[str] = None, verified_against: Optional[str] = None,
         source: str = "litteraturbanken", source_url: Optional[str] = None,
         title: Optional[str] = None,
+        status: str = "cited", topic: Optional[str] = None,
+        reference_code: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Persist a verified quotation from any supported source.
 
-        `source` is 'litteraturbanken' (default), 'kb', or 'riksarkivet'.
-        `work_id` is the source-specific id: LB lbworkid, KB package id
-        (e.g. dark-6950142), or Riksarkivet record/canvas id.  Pass `source_url`
-        from a result's page_url (optionally `title` and `page`) so the citation
-        is clickable.  Write only after reading the passage or inspecting the
-        page image; set verified_against to the image path when visually
-        checked.  Every entry is tagged with `source` so APIs are not confused.
+        `source` is 'litteraturbanken' (default), 'kb', 'riksarkivet', or a
+        newer source such as 'ksamsok', 'isof', 'riksdagen', 'sprakbanken' or
+        'alvin'.  `work_id` is the source-specific id: LB lbworkid, KB package
+        id (e.g. dark-6950142), Riksarkivet record/canvas id, or another
+        source's persistent id.  Pass `source_url` from a result's page_url
+        (optionally `title` and `page`) so the citation is clickable.  Write
+        only after reading the passage or inspecting the page image; set
+        verified_against to the image path when visually checked.
+
+        `status='dismissed'` records a known false-positive/namesake page: it
+        is skipped by future exclude_cited searches (just like cited pages)
+        but omitted from list_citations()/export_citations() bibliographies.
+        `topic` scopes exclude_cited when desired, and `reference_code` stores
+        Riksarkivet Källhänvisning, Alvin URN:NBN, K-samsök URI or Riksdagen
+        dok_id.  Duplicate (source, work_id, page, quote, status) records are
+        not appended twice.
         """
         source = (source or "litteraturbanken").strip().lower()
+        status = (status or "cited").strip().lower()
+        if status not in ("cited", "dismissed"):
+            return {"ok": False, "error": "status must be 'cited' or 'dismissed'"}
         path = os.path.join(self._root(), "citations.jsonl")
+        quote_s = (quote or "").strip()
+        want_wid = str(work_id or "").strip()
+        want_page = str(page or "").strip()
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        rec_source = str(rec.get("source") or "litteraturbanken").strip().lower()
+                        rec_status = str(rec.get("status") or "cited").strip().lower()
+                        if (rec_source == source
+                                and str(rec.get("work_id") or "").strip() == want_wid
+                                and str(rec.get("page") or "").strip() == want_page
+                                and str(rec.get("quote") or "").strip() == quote_s
+                                and rec_status == status):
+                            return {"ok": True, "duplicate": True, "recorded": rec}
+            except Exception:
+                pass
         entry: Dict[str, Any] = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "source": source,
@@ -283,7 +363,12 @@ class CitationMixin:
             "quote": quote,
             "note": note,
             "verified_against": verified_against,
+            "status": status,
         }
+        if topic is not None:
+            entry["topic"] = topic
+        if reference_code is not None:
+            entry["reference_code"] = reference_code
         if source == "litteraturbanken":
             urls, meta = self._site_urls_for_work(work_id, fetch=True)
             prefer = "faksimil" if re.search(
@@ -316,18 +401,24 @@ class CitationMixin:
 
     async def list_citations(
         self, work_id: Optional[str] = None, limit: int = 50,
-        source: Optional[str] = None,
+        source: Optional[str] = None, status: Optional[str] = "cited",
     ) -> Dict[str, Any]:
         """Read back the citation ledger, optionally filtered to one work/source.
 
-        `source` filters to 'litteraturbanken', 'kb', or 'riksarkivet'; old
-        entries without a source tag are treated as Litteraturbanken.  LB
-        entries missing page_url/markdown_link are enriched when possible.
+        `source` filters to a source tag; old entries without a source tag are
+        treated as Litteraturbanken.  `status` defaults to 'cited' so dismissed
+        false-positive pages stay out of bibliographies; pass status='all' (or
+        None) to include dismissed entries, or status='dismissed' for only
+        those.  LB entries missing page_url/markdown_link are enriched when
+        possible.
         """
         path = os.path.join(self._root(), "citations.jsonl")
         if not os.path.exists(path):
             return {"ok": True, "count": 0, "citations": [],
                     "note": "no citations recorded yet"}
+        status_filter = None
+        if status is not None and str(status).strip().lower() not in ("", "all"):
+            status_filter = str(status).strip().lower()
         out: List[Dict[str, Any]] = []
         with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
@@ -342,6 +433,9 @@ class CitationMixin:
                 if work_id and rec.get("work_id") != work_id:
                     continue
                 if source and rec.get("source") != source.strip().lower():
+                    continue
+                rec_status = str(rec.get("status") or "cited").strip().lower()
+                if status_filter and rec_status != status_filter:
                     continue
                 out.append(rec)
         limit = max(1, min(500, int(limit)))
@@ -369,3 +463,58 @@ class CitationMixin:
             if meta.get("title") and not rec.get("work_title"):
                 rec["work_title"] = meta["title"]
         return {"ok": True, "count": total, "citations": out}
+
+    async def export_citations(
+        self, fmt: str = "markdown", source: Optional[str] = None,
+        topic: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Export verified citations as 'markdown', 'bibtex', or 'csl'."""
+        res = await self.list_citations(limit=500, source=source)
+        rows = [
+            r for r in res.get("citations", [])
+            if r.get("status", "cited") == "cited"
+            and (not topic or r.get("topic") == topic)
+        ]
+        fmt = (fmt or "markdown").strip().lower()
+        if fmt == "markdown":
+            lines = []
+            for i, r in enumerate(rows, 1):
+                title = r.get("work_title") or r.get("work_id")
+                ref = f" ({r['reference_code']})" if r.get("reference_code") else ""
+                pg = f", p. {r['page']}" if r.get("page") else ""
+                link = f" — [source]({r['page_url']})" if r.get("page_url") else ""
+                lines.append(
+                    f"{i}. **{title}**{ref}{pg} [{r['source']}]{link}\n"
+                    f"   > {r.get('quote', '')}"
+                )
+            return {"ok": True, "format": "markdown", "count": len(rows),
+                    "content": "\n".join(lines)}
+        if fmt == "bibtex":
+            entries = []
+            for i, r in enumerate(rows, 1):
+                key = self._safe_id(f"{r['source']}_{r.get('work_id')}_{i}")
+                title = (r.get("work_title") or r.get("work_id") or "").replace("{", "").replace("}", "")
+                note = r.get("reference_code") or r.get("note") or ""
+                entries.append(
+                    f"@misc{{{key},\n"
+                    f"  title = {{{{{title}}}}},\n"
+                    f"  howpublished = {{{r['source']}}},\n"
+                    f"  pages = {{{r.get('page') or ''}}},\n"
+                    f"  url = {{{r.get('page_url') or ''}}},\n"
+                    f"  note = {{{note}}}\n}}"
+                )
+            return {"ok": True, "format": "bibtex", "count": len(rows),
+                    "content": "\n\n".join(entries)}
+        if fmt == "csl":
+            items = [{
+                "id": f"{r['source']}:{r.get('work_id')}:{i}",
+                "type": "manuscript" if r["source"] in ("riksarkivet", "alvin") else "document",
+                "title": r.get("work_title") or r.get("work_id"),
+                "page": r.get("page"),
+                "URL": r.get("page_url"),
+                "archive": r["source"],
+                "archive_location": r.get("reference_code"),
+                "note": r.get("quote"),
+            } for i, r in enumerate(rows, 1)]
+            return {"ok": True, "format": "csl", "count": len(rows), "items": items}
+        return {"ok": False, "error": "fmt must be 'markdown', 'bibtex', or 'csl'"}

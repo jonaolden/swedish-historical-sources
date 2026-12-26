@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import os
 import re
 import urllib.parse
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 KB_SEARCH_URL = "https://data.kb.se/search"
@@ -78,6 +80,86 @@ class KBMixin:
         if q and q.strip() and q.strip() != "*":
             url += "?q=" + urllib.parse.quote(q.strip(), safe="")
         return url
+
+    def _kb_package_index_path(self, package_id: str) -> str:
+        cache_dir = self._subroot("kb", "manifests")
+        return os.path.join(cache_dir, f"{self._safe_id(package_id)}.json")
+
+    def _kb_index_from_meta(
+        self, package_id: str, meta: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        title = self._clean_text(meta.get("name") or meta.get("title") or "") or package_id
+        files: List[str] = []
+        for f in meta.get("includes") or []:
+            if isinstance(f, dict):
+                fn = str(f.get("fileName") or "").strip().lstrip("/")
+                if fn and fn.lower().endswith((".jp2", ".jpg", ".jpeg", ".tif", ".tiff")):
+                    files.append(fn)
+        files.sort()
+        data: Dict[str, Any] = {
+            "package_id": package_id,
+            "title": title,
+            "files": files,
+            "page_count": len(files),
+        }
+        if "accessAllowed" in meta:
+            data["accessAllowed"] = meta.get("accessAllowed")
+        return data
+
+    def _kb_read_package_cache(self, package_id: str) -> Optional[Dict[str, Any]]:
+        path = self._kb_package_index_path(package_id)
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                cached = json.load(fh)
+        except Exception:
+            return None
+        if isinstance(cached, dict) and isinstance(cached.get("files"), list):
+            return cached
+        return None
+
+    def _kb_write_package_cache(self, package_id: str, data: Dict[str, Any]) -> None:
+        try:
+            with open(self._kb_package_index_path(package_id), "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _kb_package_index(self, package_id: str) -> Dict[str, Any]:
+        """Cached KB package metadata index: {title, accessAllowed, files}."""
+        package_id = (package_id or "").strip()
+        if not package_id:
+            return {"ok": False, "error": "package_id is required"}
+        cached = self._kb_read_package_cache(package_id)
+        if cached is not None:
+            return {"ok": True, "data": cached, "cached": True}
+        meta_url = (KB_OBJECT_URL.rstrip("/") + "/"
+                    + urllib.parse.quote(package_id, safe="") + ".jsonld")
+        mr = self._http_json(meta_url)
+        if not mr.get("ok"):
+            return mr
+        meta = mr.get("data") if isinstance(mr.get("data"), dict) else {}
+        data = self._kb_index_from_meta(package_id, meta)
+        self._kb_write_package_cache(package_id, data)
+        return {"ok": True, "data": data, "cached": False}
+
+    async def _akb_package_index(self, package_id: str) -> Dict[str, Any]:
+        package_id = (package_id or "").strip()
+        if not package_id:
+            return {"ok": False, "error": "package_id is required"}
+        cached = self._kb_read_package_cache(package_id)
+        if cached is not None:
+            return {"ok": True, "data": cached, "cached": True}
+        meta_url = (KB_OBJECT_URL.rstrip("/") + "/"
+                    + urllib.parse.quote(package_id, safe="") + ".jsonld")
+        mr = await self._ahttp_json(meta_url)
+        if not mr.get("ok"):
+            return mr
+        meta = mr.get("data") if isinstance(mr.get("data"), dict) else {}
+        data = self._kb_index_from_meta(package_id, meta)
+        self._kb_write_package_cache(package_id, data)
+        return {"ok": True, "data": data, "cached": False}
 
     def _kb_normalize_hit(
         self, hit: Dict[str, Any], q: str, level: str,
@@ -158,6 +240,7 @@ class KBMixin:
         from_date: Optional[str] = None, to_date: Optional[str] = None,
         sort: str = "relevance", limit: int = 10, offset: int = 0,
         snippets: int = 5, exclude_cited: bool = False,
+        expand_spelling: bool = False, topic: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search KB Digitalt / data.kb.se (digitized literature, newspapers, collections).
 
@@ -204,6 +287,7 @@ class KBMixin:
         q = (q or "").strip()
         if not q:
             return {"ok": False, "source": "kb", "error": "empty query"}
+        search_q, expanded_query = self._expand_query_for_search(q, expand_spelling)
         level = (level or "page").strip().lower()
         if level not in ("page", "work"):
             return {"ok": False, "source": "kb",
@@ -241,7 +325,7 @@ class KBMixin:
             return {"ok": False, "source": "kb",
                     "error": "from_date is after to_date"}
         base_params: Dict[str, Any] = {
-            "q": q,
+            "q": search_q,
             "searchGranularity": "part" if level == "page" else "package",
             "number_of_fragments": snips,
             "_sort": sort_key,
@@ -256,7 +340,7 @@ class KBMixin:
             base_params["from"] = from_d
         if to_d:
             base_params["to"] = to_d
-        cited = self._cited_index() if exclude_cited else None
+        cited = self._cited_index(topic=topic) if exclude_cited else None
         page_filter = cited is not None and level == "page"
         excluded_keys: set = set()
         results: List[Dict[str, Any]] = []
@@ -276,7 +360,7 @@ class KBMixin:
             params = dict(base_params)
             params["limit"] = fetch_n
             params["offset"] = raw_offset
-            r = self._http_json(KB_SEARCH_URL, params)
+            r = await self._ahttp_json(KB_SEARCH_URL, params)
             if not r.get("ok"):
                 if attempts == 0 and not results:
                     err = dict(r)
@@ -335,6 +419,8 @@ class KBMixin:
             "next_offset": raw_end if has_more else None,
             "results": results,
         }
+        if expanded_query:
+            out["expanded_query"] = expanded_query
         if cited is not None:
             out["exclude_cited"] = True
             out["excluded_cited"] = len(excluded_keys)
@@ -392,7 +478,7 @@ class KBMixin:
             return {"ok": False, "source": "kb",
                     "error": "package_id and q are required"}
         url = f"{KB_SEARCH_URL}/content/{urllib.parse.quote(package_id, safe='')}"
-        r = self._http_json(url, {"q": q})
+        r = await self._ahttp_json(url, {"q": q})
         if not r.get("ok"):
             err = dict(r)
             err["source"] = "kb"
@@ -481,6 +567,8 @@ class KBMixin:
         self, package_id: str, page: Union[int, str] = 1, part: int = 1,
         width: int = 1200, return_base64: bool = True,
         image_service_id: Optional[str] = None,
+        region: Optional[Union[str, List[int], Tuple[int, ...]]] = None,
+        padding: int = 120,
     ) -> Dict[str, Any]:
         """Download one page image from KB Digitalt as JPEG (source='kb').
 
@@ -489,6 +577,9 @@ class KBMixin:
         (use the `page` field from a hit, not a printed page label).  `part` is
         normally 1 and is used in the viewer link.  `width` is 200-2000 px.
         `image_service_id` can override package lookup if already known.
+        `region` crops with the IIIF Image API: pass the xywh string from
+        kb_search_content() (e.g. '100,200,300,50'), or '[ulx,uly,lrx,lry]';
+        `padding` adds pixels of context around the region.
 
         By default return_base64=True returns a data_uri that Open WebUI
         displays as an image in chat; the result also includes image_url,
@@ -509,9 +600,7 @@ class KBMixin:
         files: List[str] = []
         page_count = 0
         if package_id:
-            meta_url = (KB_OBJECT_URL.rstrip("/") + "/"
-                        + urllib.parse.quote(package_id, safe="") + ".jsonld")
-            mr = self._http_json(meta_url)
+            mr = await self._akb_package_index(package_id)
             if not mr.get("ok"):
                 err = dict(mr)
                 err["source"] = "kb"
@@ -522,13 +611,8 @@ class KBMixin:
                 return {"ok": False, "source": "kb", "package_id": package_id,
                         "error": "KB marks this item as limited access; page image "
                                  "is not available without permission"}
-            title = self._clean_text(meta.get("name") or meta.get("title") or "") or package_id
-            for f in meta.get("includes") or []:
-                if isinstance(f, dict):
-                    fn = str(f.get("fileName") or "").strip().lstrip("/")
-                    if fn and fn.lower().endswith((".jp2", ".jpg", ".jpeg", ".tif", ".tiff")):
-                        files.append(fn)
-            files.sort()
+            title = self._clean_text(meta.get("title") or "") or package_id
+            files = [str(f) for f in (meta.get("files") or []) if f]
             page_count = len(files)
         if image_service_id:
             service = str(image_service_id).strip().rstrip("/")
@@ -558,10 +642,15 @@ class KBMixin:
             fname = files[page_no - 1]
             service = (KB_OBJECT_URL.rstrip("/") + "/iiif/3/"
                        + urllib.parse.quote(f"{package_id}/{fname}", safe=""))
-        image_url = f"{service}/full/{width},/0/default.jpg"
+        reg_seg, reg_suffix = self._iiif_region(region, padding)
+        image_url = f"{service}/{reg_seg}/{width},/0/default.jpg"
         page_dir = self._subroot("kb", "pages")
-        base_name = package_id or "kb"
-        out_path = os.path.join(page_dir, f"{base_name}-p{page_no:04d}-w{width}.jpg")
+        base_name = package_id or (
+            "svc-" + hashlib.sha1(service.encode("utf-8")).hexdigest()[:12]
+        )
+        out_path = os.path.join(
+            page_dir, f"{self._safe_id(base_name)}-p{page_no:04d}-w{width}{reg_suffix}.jpg"
+        )
         data = b""
         cache_hit = False
         if os.path.exists(out_path):
@@ -574,8 +663,8 @@ class KBMixin:
             except Exception:
                 data = b""
         if not data:
-            img = self._fetch("GET", image_url,
-                              headers={"Accept": "image/jpeg,image/*,*/*"})
+            img = await self._afetch("GET", image_url,
+                                     headers={"Accept": "image/jpeg,image/*,*/*"})
             data = img.get("data") or b""
             if img.get("status") != 200 or not data.startswith(b"\xff\xd8"):
                 return {"ok": False, "source": "kb", "package_id": package_id,
@@ -586,6 +675,7 @@ class KBMixin:
             try:
                 with open(out_path, "wb") as fh:
                     fh.write(data)
+                self._prune_image_cache()
             except Exception:
                 pass
         title = title or package_id or "KB page"
@@ -611,6 +701,8 @@ class KBMixin:
             "note": ("Include image_markdown in the final reply to show the page; "
                      "verify OCR quotations against this image before recording a citation."),
         }
+        if region:
+            out["region"] = reg_seg
         out.update(links)
         out = {k: v for k, v in out.items() if v is not None}
         if return_base64:

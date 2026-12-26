@@ -8,6 +8,7 @@ import json
 import os
 import re
 import urllib.parse
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
@@ -73,25 +74,25 @@ class RiksarkivetMixin:
         return (RA_BILDRISNING_URL.rstrip("/") + "/"
                 + urllib.parse.quote(full, safe=""))
 
-    def _ra_manifest_index(self, manifest_url: str) -> Dict[str, Any]:
-        manifest_url = (manifest_url or "").strip()
-        if not manifest_url:
-            return {"ok": False, "error": "manifest_url is required"}
+    def _ra_manifest_cache_path(self, manifest_url: str) -> str:
         cache_dir = self._subroot("ra", "manifests")
         digest = hashlib.sha1(manifest_url.encode("utf-8")).hexdigest()
-        cache_path = os.path.join(cache_dir, digest + ".json")
-        if os.path.exists(cache_path):
-            try:
-                with open(cache_path, "r", encoding="utf-8") as fh:
-                    cached = json.load(fh)
-                if isinstance(cached, dict) and cached.get("canvases"):
-                    return {"ok": True, "data": cached, "cached": True}
-            except Exception:
-                pass
-        r = self._http_json(manifest_url)
-        if not r.get("ok"):
-            return r
-        man = r.get("data") if isinstance(r.get("data"), dict) else {}
+        return os.path.join(cache_dir, digest + ".json")
+
+    def _ra_read_manifest_cache(self, manifest_url: str) -> Optional[Dict[str, Any]]:
+        cache_path = self._ra_manifest_cache_path(manifest_url)
+        if not os.path.exists(cache_path):
+            return None
+        try:
+            with open(cache_path, "r", encoding="utf-8") as fh:
+                cached = json.load(fh)
+        except Exception:
+            return None
+        if isinstance(cached, dict) and cached.get("canvases"):
+            return cached
+        return None
+
+    def _ra_parse_manifest(self, man: Dict[str, Any], manifest_url: str) -> Dict[str, Any]:
         mlabel = man.get("label") if isinstance(man.get("label"), dict) else {}
         labels: List[str] = []
         for v in mlabel.values():
@@ -119,6 +120,7 @@ class RiksarkivetMixin:
                 page_id = m.group(1) if m else f"canvas-{idx}"
             link = self._ra_canvas_meta(c, ("Länk", "Link"))
             source_ref = self._ra_canvas_meta(c, ("Källhänvisning", "Source reference"))
+            rights = self._ra_canvas_meta(c, ("Rättigheter", "Rights"))
             alto_url = None
             for s in c.get("seeAlso") or []:
                 if isinstance(s, dict):
@@ -150,6 +152,7 @@ class RiksarkivetMixin:
                 "label": label,
                 "viewer_url": link,
                 "source_reference": source_ref,
+                "rights": rights,
                 "width": c.get("width"),
                 "height": c.get("height"),
                 "image_service_id": img_service,
@@ -157,16 +160,47 @@ class RiksarkivetMixin:
                 "alto_url": alto_url,
                 "canvas_id": cid,
             })
-        data = {
+        return {
             "manifest_url": manifest_url,
             "manifest_title": manifest_title,
             "canvases": canvases,
         }
+
+    def _ra_store_manifest(self, manifest_url: str, data: Dict[str, Any]) -> None:
         try:
-            with open(cache_path, "w", encoding="utf-8") as fh:
+            with open(self._ra_manifest_cache_path(manifest_url), "w", encoding="utf-8") as fh:
                 json.dump(data, fh, ensure_ascii=False)
         except Exception:
             pass
+
+    def _ra_manifest_index(self, manifest_url: str) -> Dict[str, Any]:
+        manifest_url = (manifest_url or "").strip()
+        if not manifest_url:
+            return {"ok": False, "error": "manifest_url is required"}
+        cached = self._ra_read_manifest_cache(manifest_url)
+        if cached is not None:
+            return {"ok": True, "data": cached, "cached": True}
+        r = self._http_json(manifest_url)
+        if not r.get("ok"):
+            return r
+        man = r.get("data") if isinstance(r.get("data"), dict) else {}
+        data = self._ra_parse_manifest(man, manifest_url)
+        self._ra_store_manifest(manifest_url, data)
+        return {"ok": True, "data": data, "cached": False}
+
+    async def _ara_manifest_index(self, manifest_url: str) -> Dict[str, Any]:
+        manifest_url = (manifest_url or "").strip()
+        if not manifest_url:
+            return {"ok": False, "error": "manifest_url is required"}
+        cached = self._ra_read_manifest_cache(manifest_url)
+        if cached is not None:
+            return {"ok": True, "data": cached, "cached": True}
+        r = await self._ahttp_json(manifest_url)
+        if not r.get("ok"):
+            return r
+        man = r.get("data") if isinstance(r.get("data"), dict) else {}
+        data = self._ra_parse_manifest(man, manifest_url)
+        self._ra_store_manifest(manifest_url, data)
         return {"ok": True, "data": data, "cached": False}
 
     @staticmethod
@@ -320,6 +354,7 @@ class RiksarkivetMixin:
         only_digitised: bool = False, object_type: Optional[str] = None,
         sort: str = "relevance", limit: int = 10, offset: int = 0,
         max_snippets: int = 3, exclude_cited: bool = False,
+        expand_spelling: bool = False, topic: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search Riksarkivet archives and AI-transcribed documents (source='riksarkivet').
 
@@ -398,11 +433,19 @@ class RiksarkivetMixin:
         if not sort_key:
             return {"ok": False, "source": "riksarkivet",
                     "error": "sort must be relevance, time_asc, time_desc, alpha_asc or alpha_desc"}
+        search_q = q
+        search_transcribed = transcribed_text
+        expanded_query: Optional[str] = None
+        if expand_spelling:
+            if transcribed_text:
+                search_transcribed, expanded_query = self._expand_query_for_search(transcribed_text, True)
+            elif q:
+                search_q, expanded_query = self._expand_query_for_search(q, True)
         base_params: Dict[str, Any] = {"sort": sort_key}
-        if q:
-            base_params["text"] = q
-        if transcribed_text:
-            base_params["transcribed_text"] = transcribed_text
+        if search_q:
+            base_params["text"] = search_q
+        if search_transcribed:
+            base_params["transcribed_text"] = search_transcribed
         if name:
             base_params["name"] = name
         if place:
@@ -418,7 +461,7 @@ class RiksarkivetMixin:
             ot = str(object_type).strip()
             if ot:
                 base_params["facet"] = f"ObjectType:{ot}"
-        cited = self._cited_index() if exclude_cited else None
+        cited = self._cited_index(topic=topic) if exclude_cited else None
         excluded_keys: set = set()
         excluded_records = 0
         results: List[Dict[str, Any]] = []
@@ -438,7 +481,7 @@ class RiksarkivetMixin:
             params = dict(base_params)
             params["limit"] = fetch_n
             params["offset"] = raw_offset
-            r = self._http_json(RA_RECORDS_URL, params)
+            r = await self._ahttp_json(RA_RECORDS_URL, params)
             if not r.get("ok"):
                 if attempts == 0 and not results:
                     err = dict(r)
@@ -506,6 +549,8 @@ class RiksarkivetMixin:
                      "verify pages with ra_get_page_image(manifest_url, page_id) "
                      "before recording a citation."),
         }
+        if expanded_query:
+            out["expanded_query"] = expanded_query
         if cited is not None:
             out["exclude_cited"] = True
             out["excluded_cited"] = len(excluded_keys)
@@ -516,9 +561,114 @@ class RiksarkivetMixin:
         out["query"] = {k: v for k, v in out["query"].items() if v is not None}
         return out
 
+    async def ra_get_page_text(
+        self, manifest_url: str, page: Union[int, str],
+        include_lines: bool = False,
+    ) -> Dict[str, Any]:
+        """Fetch and parse the full ALTO XML transcription for one Riksarkivet page.
+
+        Returns the complete page text plus page/source_reference/rights and
+        viewer links.  With include_lines=True, also returns `lines` with
+        {text, xywh} for every ALTO TextLine; pass a line's xywh (or a
+        [ulx, uly, lrx, lry] highlight) as `region` to ra_get_page_image() to
+        fetch a tightly cropped IIIF strip for visual verification.
+        """
+        idx = await self._ara_manifest_index(manifest_url)
+        if not idx.get("ok"):
+            return {**idx, "source": "riksarkivet"}
+        data_idx = idx.get("data") if isinstance(idx.get("data"), dict) else {}
+        canvases = data_idx.get("canvases") or []
+        canvas = self._ra_match_canvas(canvases, page)
+        if not canvas:
+            return {"ok": False, "source": "riksarkivet", "manifest_url": manifest_url,
+                    "error": f"page {page!r} not found"}
+        alto_url = canvas.get("alto_url")
+        if not alto_url:
+            return {"ok": False, "source": "riksarkivet", "page_id": canvas.get("page_id"),
+                    "manifest_url": manifest_url,
+                    "error": "no ALTO transcription linked on this canvas"}
+
+        alto_dir = self._subroot("ra", "alto")
+        key = hashlib.sha1(str(alto_url).encode("utf-8")).hexdigest()[:16]
+        cache_path = os.path.join(alto_dir, f"{key}.xml")
+        xml_bytes = b""
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "rb") as fh:
+                    xml_bytes = fh.read()
+            except Exception:
+                xml_bytes = b""
+        if not xml_bytes:
+            r = await self._afetch("GET", str(alto_url),
+                                   headers={"Accept": "application/xml,text/xml,*/*"})
+            if r.get("status") != 200 or not r.get("data"):
+                return {"ok": False, "source": "riksarkivet", "alto_url": alto_url,
+                        "manifest_url": manifest_url, "page_id": canvas.get("page_id"),
+                        "status": r.get("status"),
+                        "error": r.get("error") or "ALTO fetch failed"}
+            xml_bytes = r["data"]
+            try:
+                with open(cache_path, "wb") as fh:
+                    fh.write(xml_bytes)
+            except Exception:
+                pass
+
+        try:
+            root = ET.fromstring(xml_bytes)
+        except Exception as exc:
+            return {"ok": False, "source": "riksarkivet", "alto_url": alto_url,
+                    "manifest_url": manifest_url, "page_id": canvas.get("page_id"),
+                    "error": f"invalid ALTO XML: {type(exc).__name__}: {exc}"}
+        lines: List[Dict[str, Any]] = []
+        text_lines: List[str] = []
+        for elem in root.iter():
+            if elem.tag.endswith("TextLine"):
+                words = [
+                    ch.attrib.get("CONTENT", "")
+                    for ch in elem
+                    if ch.tag.endswith("String") and ch.attrib.get("CONTENT")
+                ]
+                line_text = " ".join(words).strip()
+                if not line_text:
+                    continue
+                text_lines.append(line_text)
+                if include_lines:
+                    try:
+                        hpos = int(float(elem.attrib.get("HPOS", 0)))
+                        vpos = int(float(elem.attrib.get("VPOS", 0)))
+                        w = int(float(elem.attrib.get("WIDTH", 0)))
+                        h = int(float(elem.attrib.get("HEIGHT", 0)))
+                    except Exception:
+                        hpos = vpos = w = h = 0
+                    lines.append({"text": line_text, "xywh": f"{hpos},{vpos},{w},{h}"})
+
+        out: Dict[str, Any] = {
+            "ok": True,
+            "source": "riksarkivet",
+            "manifest_url": manifest_url,
+            "page_id": canvas.get("page_id"),
+            "page_index": canvas.get("page_index"),
+            "page_count": len(canvases),
+            "source_reference": canvas.get("source_reference"),
+            "rights": canvas.get("rights"),
+            "alto_url": alto_url,
+            "text": "\n".join(text_lines),
+            "line_count": len(text_lines),
+            "note": ("ALTO/HTR text is automatic and can contain errors; inspect the "
+                     "page image with ra_get_page_image() before quoting."),
+        }
+        if include_lines:
+            out["lines"] = lines
+        viewer_url = canvas.get("viewer_url") or self._ra_viewer_url(manifest_url, canvas.get("page_id"))
+        if viewer_url:
+            out.update(self._make_link(viewer_url, data_idx.get("manifest_title") or "Riksarkivet"))
+        return {k: v for k, v in out.items() if v is not None}
+
     async def ra_get_page_image(
         self, manifest_url: str, page: Union[int, str],
         width: int = 1200, return_base64: bool = True,
+        region: Optional[Union[str, List[int], Tuple[int, ...]]] = None,
+        padding: int = 120,
     ) -> Dict[str, Any]:
         """Download a Riksarkivet page image via its IIIF manifest (source='riksarkivet').
 
@@ -526,19 +676,25 @@ class RiksarkivetMixin:
         'https://lbiiif.riksarkivet.se/arkis!A0068663/manifest').  `page` is
         either a 1-based canvas number or the page id from a snippet (e.g.
         '_00018' or 'A0068663_00018').  `width` is 200-2000 px.
+        `region` crops with the IIIF Image API: pass 'ulx,uly,w,h' (e.g. a
+        line's xywh from ra_get_page_text(include_lines=True)), or
+        [ulx, uly, lrx, lry] from ra_search highlights, or 'full';
+        `padding` adds pixels of context around the region.
 
         The small manifest index is cached in the KB/RA cache.  By default
         return_base64=True returns a data_uri for display as an image in chat;
         image_url, image_markdown, viewer page_url/markdown_link, source
-        reference and ALTO URL are included.  Always verify the AI
-        transcription against this page image before recording a citation.
+        reference, rights and ALTO URL are included.  If Riksarkivet returns
+        403 (restricted scan), the error still carries the viewer link and
+        rights metadata.  Always verify the AI transcription against this
+        page image before recording a citation.
         """
         try:
             width = max(200, min(2000, int(width)))
         except Exception:
             return {"ok": False, "source": "riksarkivet",
                     "error": "width must be an integer"}
-        idx = self._ra_manifest_index(manifest_url)
+        idx = await self._ara_manifest_index(manifest_url)
         if not idx.get("ok"):
             err = dict(idx)
             err["source"] = "riksarkivet"
@@ -551,21 +707,38 @@ class RiksarkivetMixin:
                     "manifest_url": manifest_url,
                     "error": f"page {page!r} not found in manifest",
                     "page_count": len(canvases)}
+        manifest_title = data_idx.get("manifest_title") or "Riksarkivet"
+        page_label = canvas.get("label") or str(canvas.get("page_id") or "")
+        viewer_url = (canvas.get("viewer_url")
+                      or self._ra_viewer_url(manifest_url, canvas.get("page_id")))
+        link_label = manifest_title if not page_label else f"{manifest_title} — {page_label}"
+        link_fields: Dict[str, Any] = {}
+        if viewer_url:
+            link_fields["page_url"] = viewer_url
+            link_fields["markdown_link"] = f"[{link_label}]({viewer_url})"
+        reg_seg, reg_suffix = self._iiif_region(
+            region, padding,
+            canvas_w=canvas.get("width"), canvas_h=canvas.get("height"),
+        )
         image_url = None
         svc = canvas.get("image_service_id")
         if svc:
-            image_url = str(svc).rstrip("/") + f"/full/{width},/0/default.jpg"
+            image_url = str(svc).rstrip("/") + f"/{reg_seg}/{width},/0/default.jpg"
         elif canvas.get("image_url"):
-            image_url = re.sub(r"/full/[^/]+/", f"/full/{width},/",
-                               str(canvas["image_url"]), count=1)
+            if reg_seg == "full":
+                image_url = re.sub(r"/full/[^/]+/", f"/full/{width},/",
+                                   str(canvas["image_url"]), count=1)
+            else:
+                image_url = re.sub(r"/full/[^/]+/", f"/{reg_seg}/{width},/",
+                                   str(canvas["image_url"]), count=1)
         if not image_url:
             return {"ok": False, "source": "riksarkivet",
                     "manifest_url": manifest_url, "page_id": canvas.get("page_id"),
                     "error": "manifest canvas has no image service"}
         mhash = hashlib.sha1(manifest_url.encode("utf-8")).hexdigest()[:16]
-        safe_pid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(canvas.get("page_id") or "page"))
+        safe_pid = self._safe_id(str(canvas.get("page_id") or "page"), fallback="page")
         page_dir = self._subroot("ra", "pages")
-        out_path = os.path.join(page_dir, f"{mhash}-{safe_pid}-w{width}.jpg")
+        out_path = os.path.join(page_dir, f"{mhash}-{safe_pid}-w{width}{reg_suffix}.jpg")
         data = b""
         cache_hit = False
         if os.path.exists(out_path):
@@ -578,26 +751,39 @@ class RiksarkivetMixin:
             except Exception:
                 data = b""
         if not data:
-            img = self._fetch("GET", image_url,
-                              headers={"Accept": "image/jpeg,image/*,*/*"})
+            img = await self._afetch("GET", image_url,
+                                     headers={"Accept": "image/jpeg,image/*,*/*"})
             data = img.get("data") or b""
             if img.get("status") != 200 or not data.startswith(b"\xff\xd8"):
-                return {"ok": False, "source": "riksarkivet",
-                        "manifest_url": manifest_url,
-                        "page_id": canvas.get("page_id"),
-                        "status": img.get("status"), "image_url": image_url,
-                        "bytes": len(data), "ctype": img.get("ctype"),
-                        "error": img.get("error") or "Riksarkivet did not return a JPEG image"}
+                err: Dict[str, Any] = {
+                    "ok": False,
+                    "source": "riksarkivet",
+                    "manifest_url": manifest_url,
+                    "page_id": canvas.get("page_id"),
+                    "status": img.get("status"),
+                    "image_url": image_url,
+                    "bytes": len(data),
+                    "ctype": img.get("ctype"),
+                    "error": img.get("error") or "Riksarkivet did not return a JPEG image",
+                }
+                err.update(link_fields)
+                if canvas.get("source_reference"):
+                    err["source_reference"] = canvas["source_reference"]
+                if canvas.get("rights"):
+                    err["rights"] = canvas["rights"]
+                if img.get("status") == 403:
+                    err["hint"] = (
+                        "Riksarkivet IIIF restricts scans under 110 years old or "
+                        "missing an open license tag; open page_url in the web "
+                        "viewer instead."
+                    )
+                return {k: v for k, v in err.items() if v is not None}
             try:
                 with open(out_path, "wb") as fh:
                     fh.write(data)
+                self._prune_image_cache()
             except Exception:
                 pass
-        manifest_title = data_idx.get("manifest_title") or "Riksarkivet"
-        page_label = canvas.get("label") or str(canvas.get("page_id") or "")
-        viewer_url = (canvas.get("viewer_url")
-                      or self._ra_viewer_url(manifest_url, canvas.get("page_id")))
-        link_label = manifest_title if not page_label else f"{manifest_title} — {page_label}"
         out: Dict[str, Any] = {
             "ok": True,
             "source": "riksarkivet",
@@ -618,11 +804,15 @@ class RiksarkivetMixin:
             "note": ("AI-transcribed text can contain errors; check this page image "
                      "before quoting or recording a citation."),
         }
+        if region:
+            out["region"] = reg_seg
         if viewer_url:
             out["page_url"] = viewer_url
             out["markdown_link"] = f"[{link_label}]({viewer_url})"
         if canvas.get("source_reference"):
             out["source_reference"] = canvas["source_reference"]
+        if canvas.get("rights"):
+            out["rights"] = canvas["rights"]
         if canvas.get("alto_url"):
             out["alto_url"] = canvas["alto_url"]
         out = {k: v for k, v in out.items() if v is not None}

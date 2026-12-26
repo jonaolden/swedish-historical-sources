@@ -9,7 +9,6 @@ import json
 import os
 import posixpath
 import re
-import unicodedata
 import urllib.parse
 import zipfile
 from datetime import datetime, timezone
@@ -235,7 +234,8 @@ class LitteraturbankenMixin:
 
     def _read_meta(self, work_id: str) -> Dict[str, Any]:
         try:
-            path = os.path.join(self._root(), "meta", f"{work_id}.json")
+            safe = self._safe_id(work_id)
+            path = os.path.join(self._root(), "meta", f"{safe}.json")
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             return data if isinstance(data, dict) else {}
@@ -246,7 +246,8 @@ class LitteraturbankenMixin:
         meta = self._read_meta(work_id)
         meta.update({k: v for k, v in (updates or {}).items() if v is not None})
         try:
-            path = os.path.join(self._root(), "meta", f"{work_id}.json")
+            safe = self._safe_id(work_id)
+            path = os.path.join(self._root(), "meta", f"{safe}.json")
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump(meta, fh, ensure_ascii=False, indent=2)
         except Exception:
@@ -324,9 +325,9 @@ class LitteraturbankenMixin:
         Run this first if a request fails unexpectedly.  It distinguishes
         missing outbound network from bad work IDs or missing formats.
         """
-        api = self._api_json("GET", "/deployment_info")
+        api = await self._aapi_json("GET", "/deployment_info")
         opds_url = self.valves.site_url.rstrip("/") + "/api/opds/"
-        opds = self._fetch("GET", opds_url, headers={"Accept": "application/atom+xml,*/*"})
+        opds = await self._afetch("GET", opds_url, headers={"Accept": "application/atom+xml,*/*"})
         try:
             root = self._root()
             test = os.path.join(root, ".write_test")
@@ -358,7 +359,7 @@ class LitteraturbankenMixin:
         suffix: bool = False, word_form_only: bool = False,
         modernized: Optional[bool] = None, proofread: Optional[bool] = None,
         include_modernized: bool = True, fragments: int = 3,
-        exclude_cited: bool = False,
+        exclude_cited: bool = False, topic: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Full-text search across Litteraturbanken works, with snippets.
 
@@ -415,7 +416,7 @@ class LitteraturbankenMixin:
         if include_modernized is not None:
             base_params["include_modernized"] = include_modernized
 
-        cited = self._cited_index() if exclude_cited else None
+        cited = self._cited_index(topic=topic) if exclude_cited else None
         excluded_keys: set = set()
         excluded_works = 0
         results: List[Dict[str, Any]] = []
@@ -436,7 +437,7 @@ class LitteraturbankenMixin:
             params["from"] = raw_offset
             params["to"] = raw_offset + fetch_n
             # The site lowercases searches; the index stores lowercase word forms.
-            r = self._api_json(
+            r = await self._aapi_json(
                 "GET",
                 f"/search/{urllib.parse.quote(q.lower(), safe='')}",
                 params=params,
@@ -521,6 +522,7 @@ class LitteraturbankenMixin:
         has_more = raw_end < total_n
         out: Dict[str, Any] = {
             "ok": True,
+            "source": "litteraturbanken",
             "query": q,
             "total_works": total_works,
             "returned": len(results),
@@ -567,7 +569,7 @@ class LitteraturbankenMixin:
             params["sort_field"] = sort_field
         if author_aggregation:
             params["author_aggregation"] = True
-        r = self._api_json(
+        r = await self._aapi_json(
             "GET",
             f"/query_string/{urllib.parse.quote(doc_types, safe=',')}",
             params=params,
@@ -578,6 +580,7 @@ class LitteraturbankenMixin:
         results = [self._work_summary(x) for x in (payload.get("data") or []) if isinstance(x, dict)]
         out: Dict[str, Any] = {
             "ok": True,
+            "source": "litteraturbanken",
             "query": q,
             "doc_types": doc_types,
             "total_works": payload.get("hits"),
@@ -618,7 +621,7 @@ class LitteraturbankenMixin:
             "to": offset + limit,
             "include": include or DEFAULT_INCLUDE,
         }
-        r = self._api_json(
+        r = await self._aapi_json(
             "GET",
             f"/query/{urllib.parse.quote(doc_types, safe=',')}",
             params=params,
@@ -629,6 +632,7 @@ class LitteraturbankenMixin:
         results = [self._work_summary(x) for x in (payload.get("data") or []) if isinstance(x, dict)]
         return {
             "ok": True,
+            "source": "litteraturbanken",
             "year_from": int(year_from),
             "year_to": int(year_to),
             "date_field": date_field,
@@ -644,6 +648,31 @@ class LitteraturbankenMixin:
             "exclude": "content_vector,text,sourcedesc,errata,parts",
         })
 
+    async def _awork_info_raw(self, work_id: str) -> Dict[str, Any]:
+        return await self._aapi_json("GET", "/get_work_info", params={
+            "lbworkid": work_id,
+            "exclude": "content_vector,text,sourcedesc,errata,parts",
+        })
+
+    @staticmethod
+    def _faksimil_from_recs(recs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        fak = None
+        for x in recs:
+            if not isinstance(x, dict):
+                continue
+            mt = x.get("mediatype") or x.get("doc_type")
+            if mt == "faksimil" and isinstance(x.get("pages"), list) and x.get("pages"):
+                fak = x
+                break
+        if not fak:
+            return {}
+        update: Dict[str, Any] = {
+            "faksimil_pages": [dict(p) for p in (fak.get("pages") or []) if isinstance(p, dict)],
+            "faksimil_width": fak.get("width"),
+            "faksimil_sizes": fak.get("faksimil_sizes"),
+        }
+        return {k: v for k, v in update.items() if v is not None}
+
     async def get_work_info(self, work_id: str) -> Dict[str, Any]:
         """Bibliographic metadata, available formats and page information.
 
@@ -654,14 +683,16 @@ class LitteraturbankenMixin:
         """
         work_id = (work_id or "").strip()
         if not work_id:
-            return {"ok": False, "error": "work_id is required"}
-        r = self._work_info_raw(work_id)
+            return {"ok": False, "source": "litteraturbanken",
+                    "error": "work_id is required"}
+        r = await self._awork_info_raw(work_id)
         if not r.get("ok"):
-            return r
+            return {**r, "source": "litteraturbanken"}
         payload = r.get("data") or {}
         recs = [x for x in (payload.get("data") or []) if isinstance(x, dict)]
         if not recs:
-            return {"ok": False, "work_id": work_id, "error": "work not found"}
+            return {"ok": False, "source": "litteraturbanken",
+                    "work_id": work_id, "error": "work not found"}
 
         summary = self._work_summary(recs[0])
         records: List[Dict[str, Any]] = []
@@ -705,6 +736,7 @@ class LitteraturbankenMixin:
         site_urls = self._site_urls_from_records(recs)
         out: Dict[str, Any] = {
             "ok": True,
+            "source": "litteraturbanken",
             "work_id": work_id,
             **summary,
             "available_mediatypes": [r.get("mediatype") for r in records if r.get("mediatype")],
@@ -712,12 +744,14 @@ class LitteraturbankenMixin:
             "site_urls": site_urls,
             "records": records,
         }
-        self._update_meta(work_id, {
+        meta_updates: Dict[str, Any] = {
             "work_id": work_id,
             "title": summary.get("title"),
             "author": summary.get("author"),
             "site_urls": site_urls,
-        })
+        }
+        meta_updates.update(self._faksimil_from_recs(recs))
+        self._update_meta(work_id, meta_updates)
         intro = next((rec.get("workintro") for rec in recs if rec.get("workintro")), "")
         intro_text = self._strip_html(intro)
         if intro_text:
@@ -757,13 +791,14 @@ class LitteraturbankenMixin:
         path = f"/list_all/{urllib.parse.quote(doc_types, safe=',')}"
         if author_id:
             path += "/" + urllib.parse.quote(author_id, safe="")
-        r = self._api_json("GET", path, params=params)
+        r = await self._aapi_json("GET", path, params=params)
         if not r.get("ok"):
             return r
         payload = r.get("data") or {}
         results = [self._work_summary(x) for x in (payload.get("data") or []) if isinstance(x, dict)]
         return {
             "ok": True,
+            "source": "litteraturbanken",
             "doc_types": doc_types,
             "author_id": author_id,
             "about_author": bool(author_id and about_author),
@@ -798,6 +833,14 @@ class LitteraturbankenMixin:
         url = self.valves.base_url.rstrip("/") + "/download"
         body = urllib.parse.urlencode({"files": spec}).encode("utf-8")
         return self._fetch(
+            "POST", url, body=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+
+    async def _aform_download(self, spec: str) -> Dict[str, Any]:
+        url = self.valves.base_url.rstrip("/") + "/download"
+        body = urllib.parse.urlencode({"files": spec}).encode("utf-8")
+        return await self._afetch(
             "POST", url, body=body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -871,7 +914,8 @@ class LitteraturbankenMixin:
         extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         root = self._root()
-        path = os.path.join(root, "text", f"{work_id}-etext.txt")
+        safe_wid = self._safe_id(work_id)
+        path = os.path.join(root, "text", f"{safe_wid}-etext.txt")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
         markers = PAGE_MARK_RE.findall(text)
@@ -884,7 +928,8 @@ class LitteraturbankenMixin:
             **self._read_meta(work_id),
             "work_id": work_id,
             "text_path": path,
-            "source": source,
+            "source": "litteraturbanken",
+            "text_source": source,
             "chars": len(text),
             "page_markers": len(markers),
             "bytes_downloaded": bytes_downloaded,
@@ -900,14 +945,15 @@ class LitteraturbankenMixin:
         if meta.get("site_urls"):
             record["site_urls"] = meta["site_urls"]
         try:
-            with open(os.path.join(root, "meta", f"{work_id}.json"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(root, "meta", f"{safe_wid}.json"), "w", encoding="utf-8") as fh:
                 json.dump(record, fh, ensure_ascii=False, indent=2)
         except Exception:
             pass
         out: Dict[str, Any] = {
             "ok": True,
             "work_id": work_id,
-            "source": source,
+            "source": "litteraturbanken",
+            "text_source": source,
             "text_path": path,
             "raw_path": raw_path,
             "chars": len(text),
@@ -945,15 +991,17 @@ class LitteraturbankenMixin:
 
     def _cached_work(self, work_id: str) -> Dict[str, Any]:
         root = self._root()
-        path = os.path.join(root, "text", f"{work_id}-etext.txt")
+        safe_wid = self._safe_id(work_id)
+        path = os.path.join(root, "text", f"{safe_wid}-etext.txt")
         if not os.path.exists(path):
-            return {"ok": False, "work_id": work_id, "error": "not cached",
+            return {"ok": False, "source": "litteraturbanken",
+                    "work_id": work_id, "error": "not cached",
                     "hint": "call fetch_work(work_id) first"}
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
         meta: Dict[str, Any] = {}
         try:
-            with open(os.path.join(root, "meta", f"{work_id}.json"), "r", encoding="utf-8") as fh:
+            with open(os.path.join(root, "meta", f"{safe_wid}.json"), "r", encoding="utf-8") as fh:
                 meta = json.load(fh)
         except Exception:
             pass
@@ -966,7 +1014,8 @@ class LitteraturbankenMixin:
             "chars": len(text),
             "page_markers": len(markers),
             "first_page_markers": markers[:8],
-            "source": meta.get("source"),
+            "source": "litteraturbanken",
+            "text_source": meta.get("text_source") or meta.get("source"),
             "preview": text[:280].replace("\n", " "),
         }
         for k in ("title", "author", "fetched_at", "truncated", "short_text_warning"):
@@ -993,11 +1042,13 @@ class LitteraturbankenMixin:
         """
         work_id = (work_id or "").strip()
         if not work_id:
-            return {"ok": False, "error": "work_id is required"}
+            return {"ok": False, "source": "litteraturbanken", "error": "work_id is required"}
         if prefer not in ("epub", "txt"):
-            return {"ok": False, "error": "prefer must be 'epub' or 'txt'"}
+            return {"ok": False, "source": "litteraturbanken",
+                    "error": "prefer must be 'epub' or 'txt'"}
         root = self._root()
-        text_path = os.path.join(root, "text", f"{work_id}-etext.txt")
+        safe_wid = self._safe_id(work_id)
+        text_path = os.path.join(root, "text", f"{safe_wid}-etext.txt")
         if os.path.exists(text_path) and not refresh:
             return self._cached_work(work_id)
 
@@ -1007,7 +1058,7 @@ class LitteraturbankenMixin:
             if mode == "epub":
                 url = (self.valves.site_url.rstrip("/")
                        + f"/api/opds/download/{urllib.parse.quote(work_id, safe='')}.epub")
-                r = self._fetch("GET", url, headers={"Accept": "application/epub+zip,application/zip,*/*"})
+                r = await self._afetch("GET", url, headers={"Accept": "application/epub+zip,application/zip,*/*"})
                 ctype = r.get("ctype") or ""
                 if r.get("status") == 200 and (r.get("data") or b"")[:2] == b"PK":
                     try:
@@ -1017,7 +1068,7 @@ class LitteraturbankenMixin:
                                          "error": f"invalid epub: {type(exc).__name__}: {exc}"})
                         continue
                     if text:
-                        raw_path = os.path.join(root, "raw", f"{work_id}.epub")
+                        raw_path = os.path.join(root, "raw", f"{safe_wid}.epub")
                         with open(raw_path, "wb") as fh:
                             fh.write(r["data"])
                         return self._save_work_text(
@@ -1034,7 +1085,7 @@ class LitteraturbankenMixin:
             else:
                 for mediatype in ("etext", "faksimil"):
                     spec = f"{work_id}-{mediatype}-txt"
-                    r = self._form_download(spec)
+                    r = await self._aform_download(spec)
                     ok, reason = self._form_download_ok(r)
                     if not ok:
                         attempts.append({
@@ -1045,7 +1096,7 @@ class LitteraturbankenMixin:
                         continue
                     data = r.get("data") or b""
                     text = data.decode("utf-8", "replace").lstrip("\ufeff")
-                    raw_path = os.path.join(root, "raw", f"{work_id}.txt")
+                    raw_path = os.path.join(root, "raw", f"{safe_wid}.txt")
                     with open(raw_path, "wb") as fh:
                         fh.write(data)
                     meta = {"title": "", "author": ""}
@@ -1067,7 +1118,8 @@ class LitteraturbankenMixin:
                     )
 
         return {
-            "ok": False, "work_id": work_id, "error": "no route produced text",
+            "ok": False, "source": "litteraturbanken", "work_id": work_id,
+            "error": "no route produced text",
             "attempts": attempts,
             "hint": "Check the work id with get_work_info(); a faksimil-only work "
                     "may have no transcription. Page images still work via get_page_image().",
@@ -1104,7 +1156,8 @@ class LitteraturbankenMixin:
                     text = fh.read()
             except Exception:
                 continue
-            work_id = name.split("-")[0]
+            work_id = (name[:-len("-etext.txt")]
+                       if name.endswith("-etext.txt") else name.split("-")[0])
             item: Dict[str, Any] = {
                 "work_id": work_id, "file": name, "path": p,
                 "chars": len(text), "page_markers": len(PAGE_MARK_RE.findall(text)),
@@ -1150,9 +1203,10 @@ class LitteraturbankenMixin:
         includes page_url/markdown_link for opening that page in the LB viewer.
         """
         root = self._root()
-        path = os.path.join(root, "text", f"{work_id}-etext.txt")
+        safe_wid = self._safe_id(work_id)
+        path = os.path.join(root, "text", f"{safe_wid}-etext.txt")
         if not os.path.exists(path):
-            return {"ok": False, "work_id": work_id,
+            return {"ok": False, "source": "litteraturbanken", "work_id": work_id,
                     "error": f"work {work_id} is not cached; call fetch_work(work_id) first"}
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             data = fh.read()
@@ -1172,6 +1226,7 @@ class LitteraturbankenMixin:
         current_page = self._page_at_offset(marks, offset)
         out: Dict[str, Any] = {
             "ok": True,
+            "source": "litteraturbanken",
             "work_id": work_id,
             "path": path,
             "total_chars": len(data),
@@ -1183,47 +1238,6 @@ class LitteraturbankenMixin:
         }
         out.update(self._cached_page_links(work_id, current_page))
         return out
-
-    @staticmethod
-    def _fold(s: str, mode: str = "diacritics") -> str:
-        """Normalise for matching (none / diacritics / aggressive)."""
-        t = s.replace("\u017f", "s").replace("\u00df", "ss")
-        t = t.replace("\u00e6", "ae").replace("\u00c6", "ae")
-        t = t.replace("\u0153", "oe").replace("\u0152", "oe")
-        t = t.replace("\u00f8", "o").replace("\u00d8", "o")
-        if mode == "none":
-            return t.casefold()
-        if mode == "diacritics":
-            t = (t.replace("\u00e5", "\u0001a").replace("\u00c5", "\u0001a")
-                  .replace("\u00e4", "\u0001e").replace("\u00c4", "\u0001e")
-                  .replace("\u00f6", "\u0001o").replace("\u00d6", "\u0001o"))
-        t = unicodedata.normalize("NFKD", t)
-        t = "".join(ch for ch in t if not unicodedata.combining(ch))
-        if mode == "diacritics":
-            t = (t.replace("\u0001a", "\u00e5").replace("\u0001e", "\u00e4")
-                  .replace("\u0001o", "\u00f6"))
-        return t.casefold()
-
-    @staticmethod
-    def _lev(a: str, b: str, maxd: int) -> int:
-        if a == b:
-            return 0
-        if abs(len(a) - len(b)) > maxd:
-            return maxd + 1
-        prev = list(range(len(b) + 1))
-        for i, ca in enumerate(a, 1):
-            cur = [i]
-            best = i
-            for j, cb in enumerate(b, 1):
-                cost = 0 if ca == cb else 1
-                v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
-                cur.append(v)
-                if v < best:
-                    best = v
-            if best > maxd:
-                return maxd + 1
-            prev = cur
-        return prev[-1]
 
     async def local_search(
         self, query: str, work_id: Optional[str] = None, fuzzy: bool = True,
@@ -1246,7 +1260,8 @@ class LitteraturbankenMixin:
         tdir = os.path.join(root, "text")
         names = [n for n in sorted(os.listdir(tdir)) if n.endswith(".txt")]
         if work_id:
-            names = [n for n in names if n.startswith(work_id + "-")]
+            prefix = self._safe_id(work_id) + "-"
+            names = [n for n in names if n.startswith(prefix)]
         if not names:
             return {"ok": False, "error": "no cached texts match",
                     "work_id": work_id, "hint": "call fetch_work() first"}
@@ -1270,7 +1285,8 @@ class LitteraturbankenMixin:
             if not tokens:
                 continue
             marks = [(m.start(), m.end(), m.group(1)) for m in PAGE_MARK_RE.finditer(text)]
-            work_key = name.split("-")[0]
+            work_key = (name[:-len("-etext.txt")]
+                        if name.endswith("-etext.txt") else name.split("-")[0])
             urls, meta = self._site_urls_for_work(work_key, fetch=True)
             folded = [self._fold(t[2], fold) for t in tokens]
             if fuzzy:
@@ -1333,6 +1349,7 @@ class LitteraturbankenMixin:
                         hits.append(hit)
         return {
             "ok": True,
+            "source": "litteraturbanken",
             "query": query,
             "fold_mode": fold,
             "fuzzy": bool(fuzzy),
@@ -1368,30 +1385,49 @@ class LitteraturbankenMixin:
         """
         work_id = (work_id or "").strip()
         if not work_id:
-            return {"ok": False, "error": "work_id is required"}
-        r = self._work_info_raw(work_id)
-        if not r.get("ok"):
-            return r
-        recs = [x for x in ((r.get("data") or {}).get("data") or []) if isinstance(x, dict)]
-        summary = self._work_summary(recs[0]) if recs else {}
-        site_urls = self._site_urls_from_records(recs)
-        self._update_meta(work_id, {
-            "work_id": work_id,
-            "title": summary.get("title"),
-            "author": summary.get("author"),
-            "site_urls": site_urls,
-        })
-        fak = next((x for x in recs if x.get("mediatype") == "faksimil" and x.get("pages")), None)
+            return {"ok": False, "source": "litteraturbanken", "error": "work_id is required"}
+        meta = self._read_meta(work_id)
+        fak: Optional[Dict[str, Any]] = None
+        summary: Dict[str, Any] = {}
+        site_urls: Dict[str, str] = {}
+        if meta.get("faksimil_pages"):
+            summary = {"title": meta.get("title"), "author": meta.get("author")}
+            site_urls = meta.get("site_urls") if isinstance(meta.get("site_urls"), dict) else {}
+            fak = {
+                "pages": meta.get("faksimil_pages") or [],
+                "width": meta.get("faksimil_width") or {},
+                "faksimil_sizes": meta.get("faksimil_sizes") or [],
+            }
+        else:
+            r = await self._awork_info_raw(work_id)
+            if not r.get("ok"):
+                return {**r, "source": "litteraturbanken"}
+            recs = [x for x in ((r.get("data") or {}).get("data") or []) if isinstance(x, dict)]
+            summary = self._work_summary(recs[0]) if recs else {}
+            site_urls = self._site_urls_from_records(recs)
+            meta_updates: Dict[str, Any] = {
+                "work_id": work_id,
+                "title": summary.get("title"),
+                "author": summary.get("author"),
+                "site_urls": site_urls,
+            }
+            meta_updates.update(self._faksimil_from_recs(recs))
+            self._update_meta(work_id, meta_updates)
+            fak = next(
+                (x for x in recs
+                 if (x.get("mediatype") or x.get("doc_type")) == "faksimil" and x.get("pages")),
+                None,
+            )
         if not fak:
-            return {"ok": False, "work_id": work_id,
-                    "error": "no faksimil page images for this work",
-                    "available_mediatypes": [x.get("mediatype") for x in recs]}
+            return {"ok": False, "source": "litteraturbanken", "work_id": work_id,
+                    "error": "no faksimil page images for this work"}
         pages = [x for x in (fak.get("pages") or []) if isinstance(x, dict)]
         if not pages:
-            return {"ok": False, "work_id": work_id, "error": "faksimil record has no pages"}
+            return {"ok": False, "source": "litteraturbanken",
+                    "work_id": work_id, "error": "faksimil record has no pages"}
 
         pg: Optional[Dict[str, Any]] = None
-        if isinstance(page, int):
+        if isinstance(page, int) and not isinstance(page, bool):
             if 1 <= page <= len(pages):
                 pg = pages[page - 1]
         else:
@@ -1399,7 +1435,7 @@ class LitteraturbankenMixin:
             pg = next((x for x in pages if str(x.get("pagename")) == want), None)
         if not pg:
             return {
-                "ok": False, "work_id": work_id,
+                "ok": False, "source": "litteraturbanken", "work_id": work_id,
                 "error": f"page {page!r} not found in faksimil page list",
                 "page_count": len(pages),
                 "available_labels_preview": [x.get("pagename") for x in pages[:30]],
@@ -1408,7 +1444,7 @@ class LitteraturbankenMixin:
         try:
             imagenumber = int(pg.get("imagenumber"))
         except Exception:
-            return {"ok": False, "work_id": work_id,
+            return {"ok": False, "source": "litteraturbanken", "work_id": work_id,
                     "error": "page has no imagenumber", "page": pg}
 
         width = fak.get("width") or {}
@@ -1440,24 +1476,45 @@ class LitteraturbankenMixin:
         wq = urllib.parse.quote(work_id, safe="")
         url = (self.valves.site_url.rstrip("/")
                + f"/txt/{wq}/{wq}_{size}/{wq}_{size}_{imagenumber:04d}.jpeg")
-        img = self._fetch("GET", url, headers={"Accept": "image/jpeg,image/*,*/*"})
-        data = img.get("data") or b""
-        if img.get("status") != 200 or not data.startswith(b"\xff\xd8"):
-            return {
-                "ok": False, "work_id": work_id, "page": pg.get("pagename"),
-                "status": img.get("status"), "image_url": url,
-                "ctype": img.get("ctype"), "bytes": len(data),
-                "error": img.get("error") or "site did not return a JPEG image",
-            }
-        label = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(pg.get("pagename") or imagenumber))
-        out_path = os.path.join(self._root(), "pages", f"{work_id}-p{label}-s{size}.jpg")
-        with open(out_path, "wb") as fh:
-            fh.write(data)
+        safe_wid = self._safe_id(work_id)
+        label = self._safe_id(str(pg.get("pagename") or imagenumber), fallback=str(imagenumber))
+        out_path = os.path.join(self._root(), "pages", f"{safe_wid}-p{label}-s{size}.jpg")
+        data = b""
+        cache_hit = False
+        ctype = "image/jpeg"
+        if os.path.exists(out_path):
+            try:
+                with open(out_path, "rb") as fh:
+                    cached = fh.read()
+                if cached.startswith(b"\xff\xd8"):
+                    data = cached
+                    cache_hit = True
+            except Exception:
+                data = b""
+        if not data:
+            img = await self._afetch("GET", url, headers={"Accept": "image/jpeg,image/*,*/*"})
+            data = img.get("data") or b""
+            if img.get("status") != 200 or not data.startswith(b"\xff\xd8"):
+                return {
+                    "ok": False, "source": "litteraturbanken",
+                    "work_id": work_id, "page": pg.get("pagename"),
+                    "status": img.get("status"), "image_url": url,
+                    "ctype": img.get("ctype"), "bytes": len(data),
+                    "error": img.get("error") or "site did not return a JPEG image",
+                }
+            ctype = img.get("ctype") or "image/jpeg"
+            try:
+                with open(out_path, "wb") as fh:
+                    fh.write(data)
+                self._prune_image_cache()
+            except Exception:
+                pass
         title = summary.get("title") or work_id
         page_label = pg.get("pagename")
         links = self._page_links_from_urls(site_urls, page_label, title, prefer="faksimil")
         out: Dict[str, Any] = {
             "ok": True,
+            "source": "litteraturbanken",
             "work_id": work_id,
             "page_label": page_label,
             "page_index": pg.get("pageindex"),
@@ -1468,7 +1525,8 @@ class LitteraturbankenMixin:
             "image_path": out_path,
             "image_url": url,
             "image_markdown": f"![{title} — page {page_label}]({url})",
-            "content_type": img.get("ctype"),
+            "content_type": ctype,
+            "cache_hit": cache_hit,
             "note": "The image URL is public; include image_markdown in a reply to show it. "
                     "Verify quotations against this image before recording a citation.",
         }
@@ -1509,104 +1567,189 @@ class LitteraturbankenMixin:
         self._author_cache = authors
         return authors
 
+    async def _aauthors(self, force: bool = False) -> List[Dict[str, Any]]:
+        if self._author_cache is not None and not force:
+            return self._author_cache
+        root = self._root()
+        path = os.path.join(root, "authors.json")
+        if os.path.exists(path) and not force:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, list) and data:
+                    self._author_cache = data
+                    return data
+            except Exception:
+                pass
+        r = await self._aapi_json("GET", "/get_authors", params={
+            "include": "authorid,full_name,name_for_index,surname,other_name,birth,death,wikidata,gender,external_ref",
+        })
+        if not r.get("ok"):
+            self._author_cache = []
+            return []
+        payload = r.get("data")
+        authors = payload.get("data", payload) if isinstance(payload, dict) else payload
+        if not isinstance(authors, list):
+            authors = []
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(authors, fh, ensure_ascii=False)
+        except Exception:
+            pass
+        self._author_cache = authors
+        return authors
+
     async def resolve_person(
         self, name: str, limit: int = 8, refresh: bool = False,
+        external: bool = True,
     ) -> Dict[str, Any]:
-        """Resolve a personal name against LB's author authority records.
+        """Resolve a personal name across LB, Libris XL and Wikidata.
 
-        Returns candidates with birth/death dates, alternate names, Wikidata id
-        and SBL/SKBL/SoL/BLF links.  Match order is exact, partial, then fuzzy
-        (edit distance <= 2), so abbreviated or misspelled names usually resolve.
+        The fast local pass matches LB authority records (exact, partial, then
+        fuzzy edit distance <= 2) and returns birth/death dates, alternate
+        names, Wikidata id and SBL/SKBL/SoL/BLF links.  With external=True
+        (default) it also queries Libris XL and Wikidata concurrently and maps
+        Wikidata identifiers to SBL (P3217), SKBL (P4963), Litteraturbanken
+        (P5101), SELIBR/Libris (P906), Alvin (P6821), Riksarkivet NAD (P5324)
+        and K-samsök (P1260), plus deterministic Runeberg/SBL link-outs.
         """
         name = (name or "").strip()
         if not name:
-            return {"ok": False, "error": "name is required"}
-        authors = self._authors(force=refresh)
-        if not authors:
-            return {"ok": False, "error": "could not fetch author authority list"}
-        q = self._fold(name)
-        scored: List[Tuple[int, str, Dict[str, Any]]] = []
-        for a in authors:
-            if not isinstance(a, dict):
-                continue
-            names: List[str] = []
-            for key in ("full_name", "name_for_index", "surname", "autocomplete"):
-                v = a.get(key)
-                if isinstance(v, str):
-                    names.append(v)
-            for key in ("other_name", "pseudonym"):
-                extra = a.get(key)
-                if isinstance(extra, list):
-                    for v in extra:
-                        if isinstance(v, str):
-                            names.append(v)
-                        elif isinstance(v, dict):
-                            for k2 in ("full_name", "name_for_index"):
-                                if isinstance(v.get(k2), str):
-                                    names.append(v[k2])
-            best = 99
-            for n in names:
-                fn = self._fold(n)
-                if not fn:
+            return {"ok": False, "source": "litteraturbanken", "error": "name is required"}
+        ext: Dict[str, Any] = {}
+        if external and hasattr(self, "_authority_external_lookup"):
+            try:
+                ext = await self._authority_external_lookup(name, limit)
+            except Exception as exc:
+                ext = {"errors": [f"{type(exc).__name__}: {exc}"], "libris": [], "wikidata": []}
+        authors = await self._aauthors(force=refresh)
+        local_candidates: List[Dict[str, Any]] = []
+        if authors:
+            q = self._fold(name)
+            scored: List[Tuple[int, str, Dict[str, Any]]] = []
+            for a in authors:
+                if not isinstance(a, dict):
                     continue
-                if fn == q:
-                    best = 0
-                    break
-                if q in fn or fn in q:
-                    best = min(best, 1)
-                elif len(q) >= 5 and self._lev(fn, q, 2) <= 2:
-                    best = min(best, 2)
-            if best < 99:
-                scored.append((best, str(a.get("full_name") or ""), a))
-        scored.sort(key=lambda t: (t[0], t[1]))
-        out = []
-        for score, _, a in scored[:max(1, min(50, int(limit)))]:
-            wd = a.get("wikidata") or {}
-            if not isinstance(wd, dict):
-                wd = {}
-            out.append({
-                "match_quality": {0: "exact", 1: "partial", 2: "fuzzy"}.get(score, "?"),
-                "authorid": a.get("authorid"),
-                "full_name": a.get("full_name"),
-                "surname": a.get("surname"),
-                "other_name": a.get("other_name"),
-                "birth": (a.get("birth") or {}).get("plain") if isinstance(a.get("birth"), dict) else None,
-                "death": (a.get("death") or {}).get("plain") if isinstance(a.get("death"), dict) else None,
-                "gender": a.get("gender"),
-                "sbl": wd.get("sbl_link"),
-                "skbl": wd.get("skbl_link"),
-                "sol": wd.get("sol_link"),
-                "blf": wd.get("blf_link"),
-                "wikidata_id": wd.get("wikidata_id"),
-                "wikipedia": wd.get("wikipedia"),
-                "external_ref": a.get("external_ref"),
-            })
-        return {
+                names: List[str] = []
+                for key in ("full_name", "name_for_index", "surname", "autocomplete"):
+                    v = a.get(key)
+                    if isinstance(v, str):
+                        names.append(v)
+                for key in ("other_name", "pseudonym"):
+                    extra = a.get(key)
+                    if isinstance(extra, list):
+                        for v in extra:
+                            if isinstance(v, str):
+                                names.append(v)
+                            elif isinstance(v, dict):
+                                for k2 in ("full_name", "name_for_index"):
+                                    if isinstance(v.get(k2), str):
+                                        names.append(v[k2])
+                best = 99
+                for n in names:
+                    fn = self._fold(n)
+                    if not fn:
+                        continue
+                    if fn == q:
+                        best = 0
+                        break
+                    if q in fn or fn in q:
+                        best = min(best, 1)
+                    elif len(q) >= 5 and self._lev(fn, q, 2) <= 2:
+                        best = min(best, 2)
+                if best < 99:
+                    scored.append((best, str(a.get("full_name") or ""), a))
+            scored.sort(key=lambda t: (t[0], t[1]))
+            for score, _, a in scored[:max(1, min(50, int(limit)))]:
+                wd = a.get("wikidata") or {}
+                if not isinstance(wd, dict):
+                    wd = {}
+                local_candidates.append({
+                    "match_quality": {0: "exact", 1: "partial", 2: "fuzzy"}.get(score, "?"),
+                    "authorid": a.get("authorid"),
+                    "full_name": a.get("full_name"),
+                    "surname": a.get("surname"),
+                    "other_name": a.get("other_name"),
+                    "birth": (a.get("birth") or {}).get("plain") if isinstance(a.get("birth"), dict) else None,
+                    "death": (a.get("death") or {}).get("plain") if isinstance(a.get("death"), dict) else None,
+                    "gender": a.get("gender"),
+                    "sbl": wd.get("sbl_link"),
+                    "skbl": wd.get("skbl_link"),
+                    "sol": wd.get("sol_link"),
+                    "blf": wd.get("blf_link"),
+                    "wikidata_id": wd.get("wikidata_id"),
+                    "wikipedia": wd.get("wikipedia"),
+                    "external_ref": a.get("external_ref"),
+                })
+        libris = ext.get("libris") if isinstance(ext.get("libris"), list) else []
+        wikidata = ext.get("wikidata") if isinstance(ext.get("wikidata"), list) else []
+        runeberg_url = ext.get("runeberg_search_url") or (
+            "https://runeberg.org/search/?q=" + urllib.parse.quote(name)
+            if external else None
+        )
+        if not local_candidates and not libris and not wikidata:
+            if not authors and not external:
+                return {"ok": False, "source": "litteraturbanken",
+                        "error": "could not fetch author authority list"}
+            if not authors:
+                return {"ok": False, "source": "litteraturbanken",
+                        "error": "could not fetch author authority list",
+                        "external_errors": ext.get("errors") or None}
+            return {
+                "ok": True, "source": "litteraturbanken", "query": name,
+                "n_candidates": 0, "authority_size": len(authors),
+                "candidates": [], "libris": libris, "wikidata": wikidata,
+                "runeberg_search_url": runeberg_url,
+            }
+        out: Dict[str, Any] = {
             "ok": True,
+            "source": "litteraturbanken",
             "query": name,
-            "n_candidates": len(out),
+            "n_candidates": len(local_candidates),
             "authority_size": len(authors),
-            "candidates": out,
+            "candidates": local_candidates,
         }
+        if external:
+            out["libris"] = libris
+            out["wikidata"] = wikidata
+            out["external_counts"] = {"libris": len(libris), "wikidata": len(wikidata)}
+            if runeberg_url:
+                out["runeberg_search_url"] = runeberg_url
+            sbl_urls: List[str] = []
+            if ext.get("sbl_url"):
+                sbl_urls.append(str(ext["sbl_url"]))
+            for c in local_candidates:
+                if c.get("sbl"):
+                    sbl_urls.append(str(c["sbl"]))
+            for c in wikidata:
+                if c.get("sbl_url"):
+                    sbl_urls.append(str(c["sbl_url"]))
+            if sbl_urls:
+                out["sbl_url"] = sbl_urls[0]
+            if ext.get("errors"):
+                out["external_errors"] = ext["errors"]
+        return {k: v for k, v in out.items() if v is not None}
 
     async def get_author(self, author_id: str) -> Dict[str, Any]:
         """Full authority record for one authorid, including biography text."""
         author_id = (author_id or "").strip()
         if not author_id:
-            return {"ok": False, "error": "author_id is required"}
-        r = self._api_json("GET", f"/get_author/{urllib.parse.quote(author_id, safe='')}")
+            return {"ok": False, "source": "litteraturbanken", "error": "author_id is required"}
+        r = await self._aapi_json("GET", f"/get_author/{urllib.parse.quote(author_id, safe='')}")
         if not r.get("ok"):
-            return r
+            return {**r, "source": "litteraturbanken"}
         payload = r.get("data") or {}
         rec = payload.get("data", payload) if isinstance(payload, dict) else {}
         if not isinstance(rec, dict) or not rec:
-            return {"ok": False, "author_id": author_id, "error": "author not found"}
+            return {"ok": False, "source": "litteraturbanken",
+                    "author_id": author_id, "error": "author not found"}
         wd = rec.get("wikidata") or {}
         if not isinstance(wd, dict):
             wd = {}
         bio = self._strip_html(rec.get("intro") or rec.get("intro_text") or "")
         out: Dict[str, Any] = {
             "ok": True,
+            "source": "litteraturbanken",
             "authorid": rec.get("authorid") or author_id,
             "full_name": rec.get("full_name"),
             "name_for_index": rec.get("name_for_index"),

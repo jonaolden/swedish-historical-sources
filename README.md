@@ -1,8 +1,8 @@
-# Swedish Historical Sources: LB, KB & Riksarkivet
+# Swedish Historical Sources: LB, KB, Riksarkivet & Open APIs
 
 An Open WebUI tool (`class Tools`, tool ID `litteraturbanken`) for searching,
 reading, visually verifying and citing Swedish historical sources through
-three public APIs in one namespaced interface.
+several public APIs in one namespaced interface.
 
 - **Litteraturbanken:** full-text search, works/catalogue lookup, EPUB/TXT
   download into a persistent cache, offline local search, facsimile page
@@ -10,8 +10,19 @@ three public APIs in one namespaced interface.
 - **KB Digitalt / data.kb.se:** digitized literature, newspapers, manuscripts,
   maps, portraits and other collections; page-level OCR search, IIIF content
   search and page images.
-- **Riksarkivet:** archive metadata, AI-transcribed handwritten documents and
-  IIIF page images with ALTO links.
+- **Riksarkivet:** archive metadata, AI-transcribed handwritten documents,
+  full-page ALTO XML transcriptions (`ra_get_page_text`) and IIIF page images
+  with optional region cropping.
+- **K-samsök / SOCH:** museum objects, historical photographs, buildings and
+  heritage sites (`ksamsok_search`).
+- **ISOF:** Ortnamnsregistret place-name index cards with scanned card images
+  and Sägenkartan folklore records (`isof_search`).
+- **Riksdagen open data:** parliamentary protocols, motions, propositions and
+  inquiries with optional plain-text reading (`riksdagen_search`).
+- **Språkbanken Text:** historical dictionaries (Karp) and historical corpora
+  (Korp), always with SAOB/Runeberg link-outs (`lexicon_lookup`).
+- **Cross-archive authority lookup and federated search:** `resolve_person`
+  combines LB, Libris XL and Wikidata; `search_all` fans out concurrently.
 
 The module is pure Python standard library (Pydantic is optional, used for the
 `Valves` model when available) and is designed to stay small enough for a
@@ -24,19 +35,28 @@ Open WebUI (which stores and executes a tool as a single Python source string):
 
 ```text
 swedish_historical_sources/
-  common.py           # Valves, shared HTTP/cache/text/link helpers (CommonMixin)
+  common.py           # Valves, async HTTP/rate-limit/cache/IIIF/spelling helpers (CommonMixin)
   litteraturbanken.py # LB search, downloads, images, authority (LitteraturbankenMixin)
   kb.py               # KB Digitalt search/content/images (KBMixin)
-  riksarkivet.py      # Riksarkivet search/transcriptions/images (RiksarkivetMixin)
-  citations.py        # Source-tagged ledger + exclude_cited filtering (CitationMixin)
-  tools.py            # Orchestration: class Tools combines the mixins
+  riksarkivet.py      # Riksarkivet search/ALTO/images (RiksarkivetMixin)
+  citations.py        # Source-tagged ledger, export + exclude_cited filtering (CitationMixin)
+  authority.py        # Libris XL + Wikidata authority helpers (AuthorityMixin)
+  ksamsok.py          # K-samsök / SOCH (KSamsokMixin)
+  isof.py             # Ortnamnsregistret + Sägenkartan (ISOFMixin)
+  riksdagen.py        # Riksdagen open data (RiksdagenMixin)
+  sprakbanken.py      # Karp lexicons + Korp corpora (SprakbankenMixin)
+  tools.py            # Orchestration: class Tools combines the mixins + search_all
   __init__.py         # Exports Tools
 build.py              # Bundles the package into a standalone Open WebUI file
 dist/
   swedish_historical_sources.py  # Generated single-file tool, compatible with Open WebUI
 tests/
+  fixtures/                       # ALTO / ISOF sample payloads
   test_citation_filter.py
+  test_iiif_and_alto.py
   test_modular_bundle.py
+  test_new_sources.py
+  test_spelling_and_cache.py
 ```
 
 Open WebUI calls `exec()` on the tool content and expects a top-level `Tools`
@@ -54,40 +74,63 @@ Public methods on `Tools`:
 | --- | --- |
 | Litteraturbanken | `search`, `query_string`, `search_by_date`, `get_work_info`, `list_works`, `fetch_work`, `fetch_many`, `list_cached`, `read_cached`, `local_search`, `get_page_image`, `resolve_person`, `get_author`, `probe` |
 | KB Digitalt | `kb_search`, `kb_search_content`, `kb_get_page_image` |
-| Riksarkivet | `ra_search`, `ra_get_page_image` |
-| Citations | `record_citation`, `list_citations` |
+| Riksarkivet | `ra_search`, `ra_get_page_image`, `ra_get_page_text` |
+| K-samsök / SOCH | `ksamsok_search` |
+| ISOF | `isof_search` |
+| Riksdagen | `riksdagen_search` |
+| Språkbanken | `lexicon_lookup` |
+| Federated search | `search_all` |
+| Citations | `record_citation`, `list_citations`, `export_citations` |
 
-All source-specific results include a `source` tag (`litteraturbanken`, `kb`
-or `riksarkivet`), clickable `page_url`/`markdown_link` fields, and page-image
-helpers return inline chat images plus Markdown image links.
+All source-specific results include a `source` tag (`litteraturbanken`, `kb`,
+`riksarkivet`, `ksamsok`, `isof`, `riksdagen` or `sprakbanken`), clickable
+`page_url`/`markdown_link` fields, and page-image helpers return inline chat
+images plus Markdown image links. KB and Riksarkivet image helpers accept a
+`region` (IIIF crop) and `padding`; Riksarkivet ALTO lines from
+`ra_get_page_text(include_lines=True)` carry `xywh` strings that can be passed
+directly as `region` to `ra_get_page_image`.
 
 ## Citation ledger and `exclude_cited`
 
 `record_citation()` appends verified quotations to `citations.jsonl` in the
-configured cache directory. Entries are tagged with `source` so the three APIs
-are not confused. Old entries without a source tag are treated as
-Litteraturbanken.
+configured cache directory. Entries are tagged with `source` so APIs are not
+confused; old entries without a source tag are treated as Litteraturbanken.
+Duplicate `(source, work_id, page, quote, status)` records are not appended
+twice. Optional fields:
 
-`list_citations(source=..., work_id=...)` reads the ledger back; LB entries
-missing links are enriched when possible.
+- `status="cited"` (default) or `"dismissed"` — dismissed pages are known
+  false positives/namesakes: `exclude_cited=True` skips them, but
+  `list_citations()` and `export_citations()` omit them from bibliographies.
+- `topic="project-name"` — scopes `exclude_cited` via `_cited_index(topic=...)`
+  / search `topic=` so parallel research tracks do not hide each other's pages.
+- `reference_code="..."` — Riksarkivet Källhänvisning, Alvin URN:NBN,
+  K-samsök URI, Riksdagen dok_id, etc.
 
-The three search methods accept an optional filter:
+`list_citations(source=..., work_id=..., status="cited"|"all"|"dismissed")`
+reads the ledger back; LB entries missing links are enriched when possible.
+`export_citations(fmt="markdown"|"bibtex"|"csl", source=..., topic=...)`
+exports only cited entries.
+
+The search methods accept an optional filter:
 
 ```python
 await t.search("Oldenburg", exclude_cited=True)
 await t.kb_search("Oldenburg", level="page", exclude_cited=True)
 await t.ra_search(transcribed_text="Gulddragaren", exclude_cited=True)
+await t.search_all("Oldenburg", sources=["lb", "kb", "ra"], exclude_cited=True)
 ```
 
 When `exclude_cited=True`:
 
-- The **whole citation ledger** (across chats) is read.
+- The citation ledger (across chats, or scoped to a `topic`) is read.
 - Results are filtered **by page**, using each source's page identity:
   - LB: `work_id` + `/sida/<page>/` token (or page label fallback)
   - KB: `package + part + page` from the page URL (or `package + page` when
     the ledger entry has no part); applies to `level="page"` only
   - Riksarkivet: viewer page token such as `A0068663_00018`, including pages
     inside snippets; metadata-only results can match an exact cited `page_url`
+  - Newer sources (`ksamsok`, `isof`, `riksdagen`, ...): generic `work_id` +
+    normalized `page_url` keys in `generic_keys`, implemented per source.
 - Extra API results are scanned to fill `limit`; raw totals remain unchanged
   and `has_more`/`next_offset` keep referring to raw API offsets.
 - Output includes `exclude_cited: true`, `excluded_cited` (cited pages
@@ -124,10 +167,19 @@ earlier search results are not in the ledger.
   `./lb_cache`
 - `timeout_s` — HTTP timeout in seconds
 - `user_agent` — outgoing User-Agent header
+- `max_cache_mb` — image cache budget in MB (default 500; oldest page JPEGs are pruned, citations/metadata are never pruned)
+- `ra_min_interval_s` — per-host minimum interval for Riksarkivet requests (default 1.05 s, ≤1 req/s etiquette)
+- `default_min_interval_s` — gentle burst smoothing for other hosts (default 0.20 s)
+- `max_retries` — retries on HTTP 429/503 with Retry-After/exponential backoff (default 2)
+
+Requests are non-blocking (`asyncio.to_thread`) with per-host locks and rate
+limits. Shared helpers also provide `expand_spelling=True` historical Swedish
+orthography expansion for KB/Riksarkivet single-term searches and safe
+filename IDs for cache paths.
 
 The cache stores downloaded LB texts/metadata, KB and Riksarkivet page images,
-Riksarkivet manifest indexes and `citations.jsonl`. Treat the cache as
-personal research data and do not commit it to git.
+KB/RA manifest and ALTO caches, Korp corpus selection, and `citations.jsonl`.
+Treat the cache as personal research data and do not commit it to git.
 
 ## Installing in Open WebUI
 
@@ -154,5 +206,6 @@ python3 -m unittest discover -s tests -v
 ```
 
 `tests/test_modular_bundle.py` checks that `dist/swedish_historical_sources.py`
-is up to date and exposes the same 21 async public methods as the package. The
-unit tests use synthetic citation ledgers and do not require network access.
+is up to date and exposes the same 28 async public methods as the package. The
+unit tests use synthetic citation ledgers and recorded fixtures and do not
+require network access.

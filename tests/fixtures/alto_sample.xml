@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<alto xmlns="http://www.loc.gov/standards/alto/ns-v4#">
+  <Layout>
+    <Page ID="page1" WIDTH="1000" HEIGHT="1500">
+      <PrintSpace>
+        <TextBlock ID="TB1" HPOS="0" VPOS="0" WIDTH="1000" HEIGHT="1500">
+          <TextLine ID="L1" HPOS="100" VPOS="200" WIDTH="300" HEIGHT="40">
+            <String CONTENT="Gulddragaren" HPOS="100" VPOS="200" WIDTH="150" HEIGHT="40"/>
+            <String CONTENT="i" HPOS="260" VPOS="200" WIDTH="10" HEIGHT="40"/>
+            <String CONTENT="Stockholm" HPOS="280" VPOS="200" WIDTH="120" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L2" HPOS="100" VPOS="250" WIDTH="280" HEIGHT="40">
+            <String CONTENT="andra" HPOS="100" VPOS="250" WIDTH="100" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="210" VPOS="250" WIDTH="170" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L3" HPOS="100" VPOS="300" WIDTH="260" HEIGHT="40">
+            <String CONTENT="tredje" HPOS="100" VPOS="300" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="300" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L4" HPOS="100" VPOS="350" WIDTH="260" HEIGHT="40">
+            <String CONTENT="fjärde" HPOS="100" VPOS="350" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="350" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L5" HPOS="100" VPOS="400" WIDTH="260" HEIGHT="40">
+            <String CONTENT="femte" HPOS="100" VPOS="400" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="400" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L6" HPOS="100" VPOS="450" WIDTH="260" HEIGHT="40">
+            <String CONTENT="sjätte" HPOS="100" VPOS="450" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="450" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L7" HPOS="100" VPOS="500" WIDTH="260" HEIGHT="40">
+            <String CONTENT="sjunde" HPOS="100" VPOS="500" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="500" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L8" HPOS="100" VPOS="550" WIDTH="260" HEIGHT="40">
+            <String CONTENT="åttonde" HPOS="100" VPOS="550" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="550" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L9" HPOS="100" VPOS="600" WIDTH="260" HEIGHT="40">
+            <String CONTENT="nionde" HPOS="100" VPOS="600" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="600" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L10" HPOS="100" VPOS="650" WIDTH="260" HEIGHT="40">
+            <String CONTENT="tionde" HPOS="100" VPOS="650" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="650" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L11" HPOS="100" VPOS="700" WIDTH="260" HEIGHT="40">
+            <String CONTENT="elfte" HPOS="100" VPOS="700" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="700" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L12" HPOS="100" VPOS="750" WIDTH="260" HEIGHT="40">
+            <String CONTENT="tolfte" HPOS="100" VPOS="750" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="750" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L13" HPOS="100" VPOS="800" WIDTH="260" HEIGHT="40">
+            <String CONTENT="trettonde" HPOS="100" VPOS="800" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="800" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L14" HPOS="100" VPOS="850" WIDTH="260" HEIGHT="40">
+            <String CONTENT="fjortonde" HPOS="100" VPOS="850" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="850" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+          <TextLine ID="L15" HPOS="100" VPOS="900" WIDTH="260" HEIGHT="40">
+            <String CONTENT="femtonde" HPOS="100" VPOS="900" WIDTH="110" HEIGHT="40"/>
+            <String CONTENT="raden" HPOS="220" VPOS="900" WIDTH="140" HEIGHT="40"/>
+          </TextLine>
+        </TextBlock>
+      </PrintSpace>
+    </Page>
+  </Layout>
+</alto>
