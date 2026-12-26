@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local configuration and secrets
+.env
+.env.*
+
+# Open WebUI / local research data (never publish)
+citations.jsonl
+lb_cache/
+cache/
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Downloaded page images and facsimiles
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.jp2
+*.tif
+*.tiff
+
+# Local backups
+*.bak
+*.bak-*
+*.backup
+*.orig
