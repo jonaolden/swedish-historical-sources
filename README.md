@@ -23,6 +23,9 @@ several public APIs in one namespaced interface.
   (Korp), always with SAOB/Runeberg link-outs (`lexicon_lookup`).
 - **Cross-archive authority lookup and federated search:** `resolve_person`
   combines LB, Libris XL and Wikidata; `search_all` fans out concurrently.
+- **Public scans:** `fetch_scan_image` downloads allowlisted public scan
+  images (Internet Archive, Projekt Runeberg, KB, Riksarkivet, etc.) with a
+  12 MB cap, redirect host validation and inline `data_uri` output.
 
 The module is pure Python standard library (Pydantic is optional, used for the
 `Valves` model when available) and is designed to stay small enough for a
@@ -80,6 +83,7 @@ Public methods on `Tools`:
 | Riksdagen | `riksdagen_search` |
 | Språkbanken | `lexicon_lookup` |
 | Federated search | `search_all` |
+| Public scans | `fetch_scan_image` (allowlisted archive.org, runeberg.org, kb.se, riksarkivet.se, etc.) |
 | Citations | `record_citation`, `list_citations`, `export_citations` |
 
 All source-specific results include a `source` tag (`litteraturbanken`, `kb`,
@@ -191,6 +195,11 @@ Update the tool's `content` with the dist file, regenerate function specs from
 `Tools`, update the tool metadata/name/description, and restart Open WebUI.
 Existing chats may cache old specs; use a new chat or refresh the browser.
 
+For base models (which have no stored `meta.toolIds`), a manually toggled tool
+selection can be lost on page reload. Attach the tool persistently by setting
+the model's `toolIds` (custom model) or Open WebUI's global
+`models.default_metadata` config to include `litteraturbanken`.
+
 For local development, the package can be imported directly:
 
 ```python
@@ -206,6 +215,6 @@ python3 -m unittest discover -s tests -v
 ```
 
 `tests/test_modular_bundle.py` checks that `dist/swedish_historical_sources.py`
-is up to date and exposes the same 28 async public methods as the package. The
+is up to date and exposes the same 29 async public methods as the package. The
 unit tests use synthetic citation ledgers and recorded fixtures and do not
 require network access.

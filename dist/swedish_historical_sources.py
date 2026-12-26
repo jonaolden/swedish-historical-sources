@@ -23,7 +23,8 @@ One tool with clearly namespaced methods for Swedish historical sources:
   * Språkbanken: lexicon_lookup() for historical dictionaries (Karp) and
     historical corpora (Korp), with SAOB link-outs
   * Cross-archive authority lookup via resolve_person() (LB + Libris XL +
-    Wikidata) and federated search_all()
+    Wikidata), federated search_all(), and allowlisted public scan-image
+    retrieval via fetch_scan_image()
 
 KB and Riksarkivet results include source='kb' or source='riksarkivet',
 clickable page_url/markdown_link fields, and the citation ledger records a
@@ -124,7 +125,7 @@ class CommonMixin:
     # plumbing
     def _root(self) -> str:
         d = os.path.abspath(self.valves.cache_dir)
-        for sub in ("raw", "text", "pages", "meta"):
+        for sub in ("raw", "text", "pages", "meta", "images"):
             os.makedirs(os.path.join(d, sub), exist_ok=True)
         return d
 
@@ -145,6 +146,7 @@ class CommonMixin:
     def _fetch(
         self, method: str, url: str, body: Optional[bytes] = None,
         headers: Optional[Dict[str, str]] = None,
+        max_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
         """HTTP request that keeps partial bodies on IncompleteRead."""
         h = {"User-Agent": self.valves.user_agent, "Accept": "*/*"}
@@ -154,6 +156,7 @@ class CommonMixin:
         out: Dict[str, Any] = {
             "status": 0, "data": b"", "ctype": "", "error": None,
             "truncated": False, "expected": None, "headers": {},
+            "final_url": url,
         }
         try:
             resp = urllib.request.urlopen(req, timeout=self.valves.timeout_s)
@@ -177,13 +180,20 @@ class CommonMixin:
             return out
         try:
             out["status"] = getattr(resp, "status", 0)
+            try:
+                out["final_url"] = resp.geturl() or url
+            except Exception:
+                out["final_url"] = url
             out["ctype"] = resp.headers.get("Content-Type", "")
             try:
                 out["headers"] = dict(resp.headers)
             except Exception:
                 pass
             try:
-                out["data"] = resp.read()
+                if max_bytes is not None:
+                    out["data"] = resp.read(max_bytes + 1)
+                else:
+                    out["data"] = resp.read()
             except http.client.IncompleteRead as exc:
                 out["data"] = exc.partial
                 out["truncated"] = True
@@ -259,6 +269,7 @@ class CommonMixin:
     async def _afetch(
         self, method: str, url: str, body: Optional[bytes] = None,
         headers: Optional[Dict[str, str]] = None,
+        max_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
         host = urllib.parse.urlsplit(url).netloc.lower()
         interval = self._host_interval(host)
@@ -273,7 +284,12 @@ class CommonMixin:
                 wait = interval - (time.monotonic() - last_map.get(host, 0.0))
                 if wait > 0:
                     await asyncio.sleep(wait)
-                r = await asyncio.to_thread(self._fetch, method, url, body, headers)
+                if max_bytes is None:
+                    r = await asyncio.to_thread(self._fetch, method, url, body, headers)
+                else:
+                    r = await asyncio.to_thread(
+                        self._fetch, method, url, body, headers, max_bytes,
+                    )
                 last_map[host] = time.monotonic()
                 if r.get("status") not in (429, 503) or attempt >= retries:
                     return r
@@ -389,6 +405,163 @@ class CommonMixin:
                     "preview": (r["data"] or b"")[:200].decode("utf-8", "replace")}
         return {"ok": True, "status": r["status"], "url": url, "data": payload}
 
+    _SCAN_IMAGE_HOSTS = (
+        "archive.org",
+        "archivelab.org",
+        "runeberg.org",
+        "kb.se",
+        "riksarkivet.se",
+        "litteraturbanken.se",
+        "kulturarvsdata.se",
+        "isof.se",
+    )
+
+    @classmethod
+    def _scan_image_host_allowed(cls, host: str) -> bool:
+        host = (host or "").strip().lower().rstrip(".")
+        return bool(host) and any(
+            host == allowed or host.endswith("." + allowed)
+            for allowed in cls._SCAN_IMAGE_HOSTS
+        )
+
+    @staticmethod
+    def _detect_image_type(data: bytes, ctype: str = "") -> Tuple[Optional[str], Optional[str]]:
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg", "jpg"
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png", "png"
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return "image/gif", "gif"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp", "webp"
+        ctype_main = (ctype or "").split(";")[0].strip().lower()
+        if ctype_main.startswith("image/"):
+            ext = ctype_main.split("/", 1)[1]
+            ext = {"jpeg": "jpg", "svg+xml": "svg"}.get(ext, ext)
+            return ctype_main, ext or "img"
+        return None, None
+
+    async def fetch_scan_image(
+        self, url: str, alt: Optional[str] = None, return_base64: bool = True,
+    ) -> Dict[str, Any]:
+        """Download a public scan/image URL from an allowlisted heritage host.
+
+        Use this for page scans and facsimiles outside the LB/KB/Riksarkivet
+        helpers, e.g. Internet Archive page JPEGs, Projekt Runeberg facsimiles,
+        or public IIIF images on kb.se/riksarkivet.se.  The URL host must end
+        with archive.org, archivelab.org, runeberg.org, kb.se,
+        riksarkivet.se, litteraturbanken.se, kulturarvsdata.se or isof.se.
+
+        By default the image is returned inline via data_uri and cached under
+        the image cache; image_markdown can be embedded in the final reply.
+        Do NOT pass image_url to display_file.  Verify quotations against the
+        image before recording a citation.
+        """
+        url = (url or "").strip()
+        if not url:
+            return {"ok": False, "source": "scan_image", "error": "url is required"}
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return {"ok": False, "source": "scan_image", "url": url,
+                    "error": "url must be an absolute http(s) URL"}
+        if not self._scan_image_host_allowed(parsed.hostname):
+            return {
+                "ok": False, "source": "scan_image", "url": url,
+                "error": "host is not allowlisted for scan images",
+                "allowed_hosts": list(self._SCAN_IMAGE_HOSTS),
+            }
+        max_bytes = 12 * 1024 * 1024
+        cache_key = hashlib.sha1(url.encode("utf-8")).hexdigest()
+        image_dir = self._subroot("images")
+        data = b""
+        ctype = ""
+        cache_path = None
+        final_url = url
+        cache_hit = False
+        for ext in ("jpg", "png", "gif", "webp", "img"):
+            candidate = os.path.join(image_dir, f"{cache_key}.{ext}")
+            if os.path.exists(candidate):
+                try:
+                    with open(candidate, "rb") as fh:
+                        cached = fh.read()
+                except Exception:
+                    continue
+                detected, _ = self._detect_image_type(cached)
+                if detected:
+                    data, ctype, cache_path, cache_hit = cached, detected, candidate, True
+                    break
+        if not data:
+            img = await self._afetch(
+                "GET", url,
+                headers={"Accept": "image/jpeg,image/png,image/webp,image/gif,image/*,*/*"},
+                max_bytes=max_bytes,
+            )
+            final_url = img.get("final_url") or url
+            fparsed = urllib.parse.urlsplit(final_url)
+            if (
+                fparsed.scheme not in ("http", "https")
+                or not fparsed.hostname
+                or not self._scan_image_host_allowed(fparsed.hostname)
+            ):
+                return {
+                    "ok": False, "source": "scan_image", "url": url,
+                    "final_url": final_url,
+                    "error": "redirected to a non-allowlisted host",
+                }
+            if img.get("status") != 200 or not img.get("data"):
+                return {
+                    "ok": False, "source": "scan_image", "url": url,
+                    "final_url": final_url,
+                    "status": img.get("status"), "error": img.get("error") or "image fetch failed",
+                }
+            data = img.get("data") or b""
+            ctype = img.get("ctype") or ""
+            if len(data) > max_bytes:
+                return {
+                    "ok": False, "source": "scan_image", "url": url,
+                    "final_url": final_url, "bytes": len(data),
+                    "error": f"image is larger than {max_bytes} bytes",
+                }
+            detected, ext = self._detect_image_type(data, ctype)
+            if not detected or not ext:
+                return {
+                    "ok": False, "source": "scan_image", "url": url,
+                    "content_type": ctype, "bytes": len(data),
+                    "error": "response is not a supported image (JPEG/PNG/GIF/WebP)",
+                }
+            ctype = detected
+            cache_path = os.path.join(image_dir, f"{cache_key}.{ext}")
+            try:
+                with open(cache_path, "wb") as fh:
+                    fh.write(data)
+                self._prune_image_cache()
+            except Exception:
+                pass
+        if not cache_path:
+            cache_path = os.path.join(image_dir, f"{cache_key}.img")
+        label = (alt or urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1] or "scan image")
+        label = label.replace("]", " ").strip() or "scan image"
+        out: Dict[str, Any] = {
+            "ok": True,
+            "source": "scan_image",
+            "url": url,
+            "final_url": final_url,
+            "image_url": final_url,
+            "alt": label,
+            "content_type": ctype,
+            "bytes": len(data),
+            "image_path": cache_path,
+            "image_markdown": f"![{label}]({final_url})",
+            "cache_hit": cache_hit,
+            "note": ("Image is already attached inline via data_uri; embed "
+                     "image_markdown in your reply to show it. Do NOT pass "
+                     "image_url to display_file. Verify quotations against "
+                     "this image before recording a citation."),
+        }
+        if return_base64:
+            out["data_uri"] = f"data:{ctype};base64," + base64.b64encode(data).decode("ascii")
+        return out
+
     # cache hygiene
     @staticmethod
     def _safe_id(value: str, fallback: str = "item") -> str:
@@ -402,6 +575,7 @@ class CommonMixin:
         root = self._root()
         img_dirs = [
             os.path.join(root, "pages"),
+            os.path.join(root, "images"),
             os.path.join(root, "kb", "pages"),
             os.path.join(root, "ra", "pages"),
         ]
@@ -523,7 +697,12 @@ class CommonMixin:
             nums = [int(x) for x in re.findall(r"\d+", s)]
             if len(nums) != 4:
                 return "full", ""
-            x, y, w, h = nums
+            if s.startswith("["):
+                ulx, uly, lrx, lry = nums
+                x, y = min(ulx, lrx), min(uly, lry)
+                w, h = abs(lrx - ulx), abs(lry - uly)
+            else:
+                x, y, w, h = nums
         elif isinstance(region, (list, tuple)) and len(region) == 4:
             # Support [ulx, uly, lrx, lry] directly from Riksarkivet highlights
             ulx, uly, lrx, lry = [int(v) for v in region]
@@ -542,6 +721,21 @@ class CommonMixin:
             h = min(h, max(1, int(canvas_h) - y))
         seg = f"{x},{y},{w},{h}"
         return seg, "-r" + hashlib.sha1(seg.encode()).hexdigest()[:8]
+
+    @staticmethod
+    def _iiif_size(reg_seg: str, width: int) -> str:
+        """Return a IIIF size segment, capping crops at native width (no upscale)."""
+        w = int(width)
+        if reg_seg and reg_seg != "full" and not reg_seg.startswith("pct:"):
+            parts = reg_seg.split(",")
+            if len(parts) == 4:
+                try:
+                    region_w = int(parts[2])
+                except Exception:
+                    region_w = 0
+                if region_w > 0:
+                    w = min(w, region_w)
+        return f"{w},"
 
     @staticmethod
     def _marked_text(value: Any) -> str:
@@ -1031,7 +1225,10 @@ class KBMixin:
                 "KB's open API contains digitized newspapers 1645-1876. "
                 "Newspapers from 1877 to about 1926 are searchable/readable page by page "
                 "on tidningar.kb.se but are not in the open search API; newspapers "
-                "younger than 100 years are restricted to KB/library terminals."
+                "younger than 100 years are restricted to KB/library terminals. "
+                "Present tidningar_search_url to the user as a clickable browser link; "
+                "do not fetch it with fetch_url (tidningar.kb.se is a JavaScript SPA "
+                "and returns only its title index to plain HTTP)."
             )
             tparams: Dict[str, Any] = {"q": q}
             if from_d:
@@ -1147,7 +1344,7 @@ class KBMixin:
         self, package_id: str, page: Union[int, str] = 1, part: int = 1,
         width: int = 1200, return_base64: bool = True,
         image_service_id: Optional[str] = None,
-        region: Optional[Union[str, List[int], Tuple[int, ...]]] = None,
+        region: Optional[str] = None,
         padding: int = 120,
     ) -> Dict[str, Any]:
         """Download one page image from KB Digitalt as JPEG (source='kb').
@@ -1158,8 +1355,8 @@ class KBMixin:
         normally 1 and is used in the viewer link.  `width` is 200-2000 px.
         `image_service_id` can override package lookup if already known.
         `region` crops with the IIIF Image API: pass the xywh string from
-        kb_search_content() (e.g. '100,200,300,50'), or '[ulx,uly,lrx,lry]';
-        `padding` adds pixels of context around the region.
+        kb_search_content() (e.g. '100,200,300,50'), or a bracketed string
+        '[ulx,uly,lrx,lry]'; `padding` adds pixels of context around the region.
 
         By default return_base64=True returns a data_uri that Open WebUI
         displays as an image in chat; the result also includes image_url,
@@ -1223,7 +1420,8 @@ class KBMixin:
             service = (KB_OBJECT_URL.rstrip("/") + "/iiif/3/"
                        + urllib.parse.quote(f"{package_id}/{fname}", safe=""))
         reg_seg, reg_suffix = self._iiif_region(region, padding)
-        image_url = f"{service}/{reg_seg}/{width},/0/default.jpg"
+        size_seg = self._iiif_size(reg_seg, width)
+        image_url = f"{service}/{reg_seg}/{size_seg}/0/default.jpg"
         page_dir = self._subroot("kb", "pages")
         base_name = package_id or (
             "svc-" + hashlib.sha1(service.encode("utf-8")).hexdigest()[:12]
@@ -1232,26 +1430,29 @@ class KBMixin:
             page_dir, f"{self._safe_id(base_name)}-p{page_no:04d}-w{width}{reg_suffix}.jpg"
         )
         data = b""
+        ctype = "image/jpeg"
         cache_hit = False
         if os.path.exists(out_path):
             try:
                 with open(out_path, "rb") as fh:
                     cached = fh.read()
-                if cached.startswith(b"\xff\xd8"):
-                    data = cached
-                    cache_hit = True
+                detected, _ = self._detect_image_type(cached)
+                if detected:
+                    data, ctype, cache_hit = cached, detected, True
             except Exception:
                 data = b""
         if not data:
             img = await self._afetch("GET", image_url,
-                                     headers={"Accept": "image/jpeg,image/*,*/*"})
+                                     headers={"Accept": "image/jpeg,image/png,image/*,*/*"})
             data = img.get("data") or b""
-            if img.get("status") != 200 or not data.startswith(b"\xff\xd8"):
+            detected, _ = self._detect_image_type(data, img.get("ctype") or "")
+            if img.get("status") != 200 or not detected:
                 return {"ok": False, "source": "kb", "package_id": package_id,
                         "page": page_no, "status": img.get("status"),
                         "image_url": image_url, "bytes": len(data),
                         "ctype": img.get("ctype"),
-                        "error": img.get("error") or "KB did not return a JPEG image"}
+                        "error": img.get("error") or "KB did not return an image"}
+            ctype = detected
             try:
                 with open(out_path, "wb") as fh:
                     fh.write(data)
@@ -1276,17 +1477,19 @@ class KBMixin:
             "image_url": image_url,
             "image_service_id": service,
             "image_markdown": f"![{title} — page {page_no}]({image_url})",
-            "content_type": "image/jpeg",
+            "content_type": ctype,
             "cache_hit": cache_hit,
-            "note": ("Include image_markdown in the final reply to show the page; "
-                     "verify OCR quotations against this image before recording a citation."),
+            "note": ("Image is already attached inline via data_uri; embed "
+                     "image_markdown in your reply to show the page. Do NOT pass "
+                     "image_url to display_file. Verify OCR quotations against "
+                     "this image before recording a citation."),
         }
         if region:
             out["region"] = reg_seg
         out.update(links)
         out = {k: v for k, v in out.items() if v is not None}
         if return_base64:
-            out["data_uri"] = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+            out["data_uri"] = f"data:{ctype};base64," + base64.b64encode(data).decode("ascii")
         return out
 
 # ------------------------------------------------------------------
@@ -2802,8 +3005,10 @@ class LitteraturbankenMixin:
             "image_markdown": f"![{title} — page {page_label}]({url})",
             "content_type": ctype,
             "cache_hit": cache_hit,
-            "note": "The image URL is public; include image_markdown in a reply to show it. "
-                    "Verify quotations against this image before recording a citation.",
+            "note": "Image is already attached inline via data_uri; embed "
+                    "image_markdown in your reply to show it. Do NOT pass image_url "
+                    "to display_file. The image URL is public. Verify quotations "
+                    "against this image before recording a citation.",
         }
         out.update(links)
         if return_base64:
@@ -3705,7 +3910,7 @@ class RiksarkivetMixin:
     async def ra_get_page_image(
         self, manifest_url: str, page: Union[int, str],
         width: int = 1200, return_base64: bool = True,
-        region: Optional[Union[str, List[int], Tuple[int, ...]]] = None,
+        region: Optional[str] = None,
         padding: int = 120,
     ) -> Dict[str, Any]:
         """Download a Riksarkivet page image via its IIIF manifest (source='riksarkivet').
@@ -3716,7 +3921,7 @@ class RiksarkivetMixin:
         '_00018' or 'A0068663_00018').  `width` is 200-2000 px.
         `region` crops with the IIIF Image API: pass 'ulx,uly,w,h' (e.g. a
         line's xywh from ra_get_page_text(include_lines=True)), or
-        [ulx, uly, lrx, lry] from ra_search highlights, or 'full';
+        '[ulx,uly,lrx,lry]' from ra_search highlights, or 'full';
         `padding` adds pixels of context around the region.
 
         The small manifest index is cached in the KB/RA cache.  By default
@@ -3758,16 +3963,17 @@ class RiksarkivetMixin:
             region, padding,
             canvas_w=canvas.get("width"), canvas_h=canvas.get("height"),
         )
+        size_seg = self._iiif_size(reg_seg, width)
         image_url = None
         svc = canvas.get("image_service_id")
         if svc:
-            image_url = str(svc).rstrip("/") + f"/{reg_seg}/{width},/0/default.jpg"
+            image_url = str(svc).rstrip("/") + f"/{reg_seg}/{size_seg}/0/default.jpg"
         elif canvas.get("image_url"):
             if reg_seg == "full":
-                image_url = re.sub(r"/full/[^/]+/", f"/full/{width},/",
+                image_url = re.sub(r"/full/[^/]+/", f"/full/{size_seg}/",
                                    str(canvas["image_url"]), count=1)
             else:
-                image_url = re.sub(r"/full/[^/]+/", f"/{reg_seg}/{width},/",
+                image_url = re.sub(r"/full/[^/]+/", f"/{reg_seg}/{size_seg}/",
                                    str(canvas["image_url"]), count=1)
         if not image_url:
             return {"ok": False, "source": "riksarkivet",
@@ -3778,21 +3984,23 @@ class RiksarkivetMixin:
         page_dir = self._subroot("ra", "pages")
         out_path = os.path.join(page_dir, f"{mhash}-{safe_pid}-w{width}{reg_suffix}.jpg")
         data = b""
+        ctype = "image/jpeg"
         cache_hit = False
         if os.path.exists(out_path):
             try:
                 with open(out_path, "rb") as fh:
                     cached = fh.read()
-                if cached.startswith(b"\xff\xd8"):
-                    data = cached
-                    cache_hit = True
+                detected, _ = self._detect_image_type(cached)
+                if detected:
+                    data, ctype, cache_hit = cached, detected, True
             except Exception:
                 data = b""
         if not data:
             img = await self._afetch("GET", image_url,
-                                     headers={"Accept": "image/jpeg,image/*,*/*"})
+                                     headers={"Accept": "image/jpeg,image/png,image/*,*/*"})
             data = img.get("data") or b""
-            if img.get("status") != 200 or not data.startswith(b"\xff\xd8"):
+            detected, _ = self._detect_image_type(data, img.get("ctype") or "")
+            if img.get("status") != 200 or not detected:
                 err: Dict[str, Any] = {
                     "ok": False,
                     "source": "riksarkivet",
@@ -3802,7 +4010,7 @@ class RiksarkivetMixin:
                     "image_url": image_url,
                     "bytes": len(data),
                     "ctype": img.get("ctype"),
-                    "error": img.get("error") or "Riksarkivet did not return a JPEG image",
+                    "error": img.get("error") or "Riksarkivet did not return an image",
                 }
                 err.update(link_fields)
                 if canvas.get("source_reference"):
@@ -3816,6 +4024,7 @@ class RiksarkivetMixin:
                         "viewer instead."
                     )
                 return {k: v for k, v in err.items() if v is not None}
+            ctype = detected
             try:
                 with open(out_path, "wb") as fh:
                     fh.write(data)
@@ -3837,10 +4046,13 @@ class RiksarkivetMixin:
             "image_path": out_path,
             "image_url": image_url,
             "image_markdown": f"![{manifest_title} — {page_label}]({image_url})",
-            "content_type": "image/jpeg",
+            "content_type": ctype,
             "cache_hit": cache_hit,
-            "note": ("AI-transcribed text can contain errors; check this page image "
-                     "before quoting or recording a citation."),
+            "note": ("Image is already attached inline via data_uri; embed "
+                     "image_markdown in your reply to show the page. Do NOT pass "
+                     "image_url to display_file. AI-transcribed text can contain "
+                     "errors; check this page image before quoting or recording "
+                     "a citation."),
         }
         if region:
             out["region"] = reg_seg
@@ -3855,7 +4067,7 @@ class RiksarkivetMixin:
             out["alto_url"] = canvas["alto_url"]
         out = {k: v for k, v in out.items() if v is not None}
         if return_base64:
-            out["data_uri"] = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+            out["data_uri"] = f"data:{ctype};base64," + base64.b64encode(data).decode("ascii")
         return out
 
 # ------------------------------------------------------------------

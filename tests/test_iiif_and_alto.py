@@ -40,11 +40,16 @@ class IIIFAndAltoTests(unittest.TestCase):
     def test_iiif_region_riksarkivet_ulx_uly_lrx_lry(self):
         seg, suffix = self.tools._iiif_region([100, 200, 400, 250], padding=50)
         self.assertEqual(seg, "50,150,400,150")
+        str_seg, str_suffix = self.tools._iiif_region(
+            "[100, 200, 400, 250]", padding=50,
+        )
         same_seg, same_suffix = self.tools._iiif_region(
             "100,200,300,50", padding=50,
         )
         self.assertEqual(seg, same_seg)
+        self.assertEqual(str_seg, same_seg)
         self.assertEqual(suffix, same_suffix)
+        self.assertEqual(str_suffix, same_suffix)
 
     def test_iiif_region_full_and_pct(self):
         self.assertEqual(self.tools._iiif_region(None), ("full", ""))
@@ -83,6 +88,39 @@ class IIIFAndAltoTests(unittest.TestCase):
         alto_bytes = (FIXTURES / "alto_sample.xml").read_bytes()
         with open(os.path.join(adir, key + ".xml"), "wb") as fh:
             fh.write(alto_bytes)
+
+    def test_ra_get_page_image_caps_crop_width_and_accepts_png(self):
+        manifest_url = "https://lbiiif.riksarkivet.se/arkis!A0068663/manifest"
+        alto_url = "https://sok.riksarkivet.se/dokument/alto/A006/A0068663/A0068663_00001.xml"
+        self._write_manifest_and_alto(manifest_url, alto_url)
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        calls = []
+
+        async def fake_afetch(method, url, body=None, headers=None, max_bytes=None):
+            calls.append(url)
+            return {
+                "status": 200, "data": png, "ctype": "image/png",
+                "error": None, "headers": {}, "final_url": url,
+            }
+
+        self.tools._afetch = fake_afetch
+        res = asyncio.run(self.tools.ra_get_page_image(
+            manifest_url, "A0068663_00001", width=1200, region="100,200,300,40",
+            padding=0,
+        ))
+        self.assertTrue(res.get("ok"), res)
+        self.assertIn("/100,200,300,40/300,/0/default.jpg", res["image_url"])
+        self.assertEqual(res["content_type"], "image/png")
+        self.assertTrue(res["data_uri"].startswith("data:image/png;base64,"))
+        # A cached PNG is still recognized as PNG (not JPEG) on the second call.
+        res2 = asyncio.run(self.tools.ra_get_page_image(
+            manifest_url, "A0068663_00001", width=1200, region="100,200,300,40",
+            padding=0,
+        ))
+        self.assertTrue(res2.get("cache_hit"))
+        self.assertEqual(res2["content_type"], "image/png")
+        self.assertTrue(res2["data_uri"].startswith("data:image/png;base64,"))
+        self.assertEqual(len(calls), 1)
 
     def test_ra_get_page_text_reads_full_alto_and_lines(self):
         manifest_url = "https://lbiiif.riksarkivet.se/arkis!A0068663/manifest"

@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -142,9 +143,130 @@ class SpellingAndCacheTests(unittest.TestCase):
             region="100,200,300,50", padding=50,
         ))
         self.assertTrue(r.get("ok"), r)
-        self.assertIn("/50,150,400,150/800,/0/default.jpg", r["image_url"])
+        self.assertIn("/50,150,400,150/400,/0/default.jpg", r["image_url"])
         self.assertIn("-r", os.path.basename(r["image_path"]))
         self.assertEqual(r["region"], "50,150,400,150")
+        # Crops larger than requested width keep the requested width.
+        self.assertEqual(self.tools._iiif_size("50,150,400,150", 400), "400,")
+        self.assertEqual(self.tools._iiif_size("50,150,1000,150", 800), "800,")
+        self.assertEqual(self.tools._iiif_size("full", 1200), "1200,")
+
+    def test_kb_png_response_ctype_data_uri_and_cache(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        calls = []
+
+        async def fake_afetch(method, url, body=None, headers=None):
+            calls.append(url)
+            return {
+                "status": 200, "data": png, "ctype": "image/png",
+                "error": None, "headers": {},
+            }
+
+        self.tools._afetch = fake_afetch
+        r = asyncio.run(self.tools.kb_get_page_image(
+            "", page=1, width=600, region="0,0,300,100", padding=0,
+            image_service_id="https://data.kb.se/iiif/3/dark-1/0001.jp2",
+        ))
+        self.assertTrue(r.get("ok"), r)
+        self.assertIn("/0,0,300,100/300,/0/default.jpg", r["image_url"])
+        self.assertEqual(r["content_type"], "image/png")
+        self.assertTrue(r["data_uri"].startswith("data:image/png;base64,"))
+        self.assertFalse(r.get("cache_hit"))
+        r2 = asyncio.run(self.tools.kb_get_page_image(
+            "", page=1, width=600, region="0,0,300,100", padding=0,
+            image_service_id="https://data.kb.se/iiif/3/dark-1/0001.jp2",
+        ))
+        self.assertTrue(r2.get("cache_hit"))
+        self.assertEqual(r2["content_type"], "image/png")
+        self.assertTrue(r2["data_uri"].startswith("data:image/png;base64,"))
+        self.assertEqual(len(calls), 1)
+
+    def test_fetch_tracks_final_url_and_byte_cap(self):
+        class FakeResponse:
+            status = 200
+            headers = {"Content-Type": "image/jpeg"}
+
+            def geturl(self):
+                return "https://ia123.us.archive.org/page.jpg"
+
+            def read(self, n=-1):
+                self.read_n = n
+                return b"\xff\xd8\xff" + b"x" * 10
+
+            def close(self):
+                pass
+
+        fake = FakeResponse()
+        with mock.patch("urllib.request.urlopen", return_value=fake):
+            r = self.tools._fetch("GET", "https://archive.org/page.jpg", max_bytes=10)
+        self.assertEqual(fake.read_n, 11)
+        self.assertEqual(r["final_url"], "https://ia123.us.archive.org/page.jpg")
+        self.assertTrue(r["data"].startswith(b"\xff\xd8\xff"))
+
+    def test_fetch_scan_image_allowlist_cache_and_inline_data(self):
+        calls = []
+        captured = {}
+
+        async def fake_afetch(method, url, body=None, headers=None, max_bytes=None):
+            calls.append(url)
+            captured["max_bytes"] = max_bytes
+            out = jpeg_response(url.encode("utf-8"))
+            out["final_url"] = url
+            return out
+
+        self.tools._afetch = fake_afetch
+        r = asyncio.run(self.tools.fetch_scan_image(
+            "https://runeberg.org/img/fcstorborg/0220.1.jpg",
+            alt="Forsstrand page 190",
+        ))
+        self.assertTrue(r.get("ok"), r)
+        self.assertEqual(r["source"], "scan_image")
+        self.assertEqual(r["content_type"], "image/jpeg")
+        self.assertEqual(captured["max_bytes"], 12 * 1024 * 1024)
+        self.assertTrue(r["data_uri"].startswith("data:image/jpeg;base64,"))
+        self.assertIn("![Forsstrand page 190]", r["image_markdown"])
+        self.assertIn("display_file", r["note"])
+        self.assertTrue(os.path.exists(r["image_path"]))
+        self.assertFalse(r.get("cache_hit"))
+        # Cached image is reused without another HTTP request.
+        r2 = asyncio.run(self.tools.fetch_scan_image(
+            "https://runeberg.org/img/fcstorborg/0220.1.jpg",
+        ))
+        self.assertTrue(r2.get("cache_hit"))
+        self.assertEqual(len(calls), 1)
+        # Non-allowlisted hosts are rejected, including substring lookalikes.
+        for bad_host in ("example.com", "notarchive.org"):
+            bad = asyncio.run(self.tools.fetch_scan_image(
+                f"https://{bad_host}/scan.jpg",
+            ))
+            self.assertFalse(bad.get("ok"))
+            self.assertIn("allowlisted", bad.get("error", ""))
+        # Post-redirect off-domain hops are rejected.
+        async def fake_redirect(method, url, body=None, headers=None, max_bytes=None):
+            out = jpeg_response(b"redirect")
+            out["final_url"] = "https://evil.example/scan.jpg"
+            return out
+
+        self.tools._afetch = fake_redirect
+        bad_redirect = asyncio.run(self.tools.fetch_scan_image(
+            "https://archive.org/download/item/page.jpg",
+        ))
+        self.assertFalse(bad_redirect.get("ok"))
+        self.assertIn("redirected to a non-allowlisted host", bad_redirect.get("error", ""))
+        # Non-image responses are rejected.
+        async def fake_html(method, url, body=None, headers=None, max_bytes=None):
+            return {
+                "status": 200, "data": b"<html>not an image</html>",
+                "ctype": "text/html", "error": None, "truncated": False,
+                "expected": None, "headers": {}, "final_url": url,
+            }
+
+        self.tools._afetch = fake_html
+        bad2 = asyncio.run(self.tools.fetch_scan_image(
+            "https://archive.org/download/item/page.jpg",
+        ))
+        self.assertFalse(bad2.get("ok"))
+        self.assertIn("not a supported image", bad2.get("error", ""))
 
     def test_lb_get_page_image_caches_work_info_and_meta(self):
         work_info = {

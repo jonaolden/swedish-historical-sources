@@ -667,7 +667,7 @@ class RiksarkivetMixin:
     async def ra_get_page_image(
         self, manifest_url: str, page: Union[int, str],
         width: int = 1200, return_base64: bool = True,
-        region: Optional[Union[str, List[int], Tuple[int, ...]]] = None,
+        region: Optional[str] = None,
         padding: int = 120,
     ) -> Dict[str, Any]:
         """Download a Riksarkivet page image via its IIIF manifest (source='riksarkivet').
@@ -678,7 +678,7 @@ class RiksarkivetMixin:
         '_00018' or 'A0068663_00018').  `width` is 200-2000 px.
         `region` crops with the IIIF Image API: pass 'ulx,uly,w,h' (e.g. a
         line's xywh from ra_get_page_text(include_lines=True)), or
-        [ulx, uly, lrx, lry] from ra_search highlights, or 'full';
+        '[ulx,uly,lrx,lry]' from ra_search highlights, or 'full';
         `padding` adds pixels of context around the region.
 
         The small manifest index is cached in the KB/RA cache.  By default
@@ -720,16 +720,17 @@ class RiksarkivetMixin:
             region, padding,
             canvas_w=canvas.get("width"), canvas_h=canvas.get("height"),
         )
+        size_seg = self._iiif_size(reg_seg, width)
         image_url = None
         svc = canvas.get("image_service_id")
         if svc:
-            image_url = str(svc).rstrip("/") + f"/{reg_seg}/{width},/0/default.jpg"
+            image_url = str(svc).rstrip("/") + f"/{reg_seg}/{size_seg}/0/default.jpg"
         elif canvas.get("image_url"):
             if reg_seg == "full":
-                image_url = re.sub(r"/full/[^/]+/", f"/full/{width},/",
+                image_url = re.sub(r"/full/[^/]+/", f"/full/{size_seg}/",
                                    str(canvas["image_url"]), count=1)
             else:
-                image_url = re.sub(r"/full/[^/]+/", f"/{reg_seg}/{width},/",
+                image_url = re.sub(r"/full/[^/]+/", f"/{reg_seg}/{size_seg}/",
                                    str(canvas["image_url"]), count=1)
         if not image_url:
             return {"ok": False, "source": "riksarkivet",
@@ -740,21 +741,23 @@ class RiksarkivetMixin:
         page_dir = self._subroot("ra", "pages")
         out_path = os.path.join(page_dir, f"{mhash}-{safe_pid}-w{width}{reg_suffix}.jpg")
         data = b""
+        ctype = "image/jpeg"
         cache_hit = False
         if os.path.exists(out_path):
             try:
                 with open(out_path, "rb") as fh:
                     cached = fh.read()
-                if cached.startswith(b"\xff\xd8"):
-                    data = cached
-                    cache_hit = True
+                detected, _ = self._detect_image_type(cached)
+                if detected:
+                    data, ctype, cache_hit = cached, detected, True
             except Exception:
                 data = b""
         if not data:
             img = await self._afetch("GET", image_url,
-                                     headers={"Accept": "image/jpeg,image/*,*/*"})
+                                     headers={"Accept": "image/jpeg,image/png,image/*,*/*"})
             data = img.get("data") or b""
-            if img.get("status") != 200 or not data.startswith(b"\xff\xd8"):
+            detected, _ = self._detect_image_type(data, img.get("ctype") or "")
+            if img.get("status") != 200 or not detected:
                 err: Dict[str, Any] = {
                     "ok": False,
                     "source": "riksarkivet",
@@ -764,7 +767,7 @@ class RiksarkivetMixin:
                     "image_url": image_url,
                     "bytes": len(data),
                     "ctype": img.get("ctype"),
-                    "error": img.get("error") or "Riksarkivet did not return a JPEG image",
+                    "error": img.get("error") or "Riksarkivet did not return an image",
                 }
                 err.update(link_fields)
                 if canvas.get("source_reference"):
@@ -778,6 +781,7 @@ class RiksarkivetMixin:
                         "viewer instead."
                     )
                 return {k: v for k, v in err.items() if v is not None}
+            ctype = detected
             try:
                 with open(out_path, "wb") as fh:
                     fh.write(data)
@@ -799,10 +803,13 @@ class RiksarkivetMixin:
             "image_path": out_path,
             "image_url": image_url,
             "image_markdown": f"![{manifest_title} — {page_label}]({image_url})",
-            "content_type": "image/jpeg",
+            "content_type": ctype,
             "cache_hit": cache_hit,
-            "note": ("AI-transcribed text can contain errors; check this page image "
-                     "before quoting or recording a citation."),
+            "note": ("Image is already attached inline via data_uri; embed "
+                     "image_markdown in your reply to show the page. Do NOT pass "
+                     "image_url to display_file. AI-transcribed text can contain "
+                     "errors; check this page image before quoting or recording "
+                     "a citation."),
         }
         if region:
             out["region"] = reg_seg
@@ -817,5 +824,5 @@ class RiksarkivetMixin:
             out["alto_url"] = canvas["alto_url"]
         out = {k: v for k, v in out.items() if v is not None}
         if return_base64:
-            out["data_uri"] = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+            out["data_uri"] = f"data:{ctype};base64," + base64.b64encode(data).decode("ascii")
         return out

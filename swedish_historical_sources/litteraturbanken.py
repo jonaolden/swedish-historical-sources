@@ -1527,8 +1527,10 @@ class LitteraturbankenMixin:
             "image_markdown": f"![{title} — page {page_label}]({url})",
             "content_type": ctype,
             "cache_hit": cache_hit,
-            "note": "The image URL is public; include image_markdown in a reply to show it. "
-                    "Verify quotations against this image before recording a citation.",
+            "note": "Image is already attached inline via data_uri; embed "
+                    "image_markdown in your reply to show it. Do NOT pass image_url "
+                    "to display_file. The image URL is public. Verify quotations "
+                    "against this image before recording a citation.",
         }
         out.update(links)
         if return_base64:

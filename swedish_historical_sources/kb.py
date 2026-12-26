@@ -451,7 +451,10 @@ class KBMixin:
                 "KB's open API contains digitized newspapers 1645-1876. "
                 "Newspapers from 1877 to about 1926 are searchable/readable page by page "
                 "on tidningar.kb.se but are not in the open search API; newspapers "
-                "younger than 100 years are restricted to KB/library terminals."
+                "younger than 100 years are restricted to KB/library terminals. "
+                "Present tidningar_search_url to the user as a clickable browser link; "
+                "do not fetch it with fetch_url (tidningar.kb.se is a JavaScript SPA "
+                "and returns only its title index to plain HTTP)."
             )
             tparams: Dict[str, Any] = {"q": q}
             if from_d:
@@ -567,7 +570,7 @@ class KBMixin:
         self, package_id: str, page: Union[int, str] = 1, part: int = 1,
         width: int = 1200, return_base64: bool = True,
         image_service_id: Optional[str] = None,
-        region: Optional[Union[str, List[int], Tuple[int, ...]]] = None,
+        region: Optional[str] = None,
         padding: int = 120,
     ) -> Dict[str, Any]:
         """Download one page image from KB Digitalt as JPEG (source='kb').
@@ -578,8 +581,8 @@ class KBMixin:
         normally 1 and is used in the viewer link.  `width` is 200-2000 px.
         `image_service_id` can override package lookup if already known.
         `region` crops with the IIIF Image API: pass the xywh string from
-        kb_search_content() (e.g. '100,200,300,50'), or '[ulx,uly,lrx,lry]';
-        `padding` adds pixels of context around the region.
+        kb_search_content() (e.g. '100,200,300,50'), or a bracketed string
+        '[ulx,uly,lrx,lry]'; `padding` adds pixels of context around the region.
 
         By default return_base64=True returns a data_uri that Open WebUI
         displays as an image in chat; the result also includes image_url,
@@ -643,7 +646,8 @@ class KBMixin:
             service = (KB_OBJECT_URL.rstrip("/") + "/iiif/3/"
                        + urllib.parse.quote(f"{package_id}/{fname}", safe=""))
         reg_seg, reg_suffix = self._iiif_region(region, padding)
-        image_url = f"{service}/{reg_seg}/{width},/0/default.jpg"
+        size_seg = self._iiif_size(reg_seg, width)
+        image_url = f"{service}/{reg_seg}/{size_seg}/0/default.jpg"
         page_dir = self._subroot("kb", "pages")
         base_name = package_id or (
             "svc-" + hashlib.sha1(service.encode("utf-8")).hexdigest()[:12]
@@ -652,26 +656,29 @@ class KBMixin:
             page_dir, f"{self._safe_id(base_name)}-p{page_no:04d}-w{width}{reg_suffix}.jpg"
         )
         data = b""
+        ctype = "image/jpeg"
         cache_hit = False
         if os.path.exists(out_path):
             try:
                 with open(out_path, "rb") as fh:
                     cached = fh.read()
-                if cached.startswith(b"\xff\xd8"):
-                    data = cached
-                    cache_hit = True
+                detected, _ = self._detect_image_type(cached)
+                if detected:
+                    data, ctype, cache_hit = cached, detected, True
             except Exception:
                 data = b""
         if not data:
             img = await self._afetch("GET", image_url,
-                                     headers={"Accept": "image/jpeg,image/*,*/*"})
+                                     headers={"Accept": "image/jpeg,image/png,image/*,*/*"})
             data = img.get("data") or b""
-            if img.get("status") != 200 or not data.startswith(b"\xff\xd8"):
+            detected, _ = self._detect_image_type(data, img.get("ctype") or "")
+            if img.get("status") != 200 or not detected:
                 return {"ok": False, "source": "kb", "package_id": package_id,
                         "page": page_no, "status": img.get("status"),
                         "image_url": image_url, "bytes": len(data),
                         "ctype": img.get("ctype"),
-                        "error": img.get("error") or "KB did not return a JPEG image"}
+                        "error": img.get("error") or "KB did not return an image"}
+            ctype = detected
             try:
                 with open(out_path, "wb") as fh:
                     fh.write(data)
@@ -696,15 +703,17 @@ class KBMixin:
             "image_url": image_url,
             "image_service_id": service,
             "image_markdown": f"![{title} — page {page_no}]({image_url})",
-            "content_type": "image/jpeg",
+            "content_type": ctype,
             "cache_hit": cache_hit,
-            "note": ("Include image_markdown in the final reply to show the page; "
-                     "verify OCR quotations against this image before recording a citation."),
+            "note": ("Image is already attached inline via data_uri; embed "
+                     "image_markdown in your reply to show the page. Do NOT pass "
+                     "image_url to display_file. Verify OCR quotations against "
+                     "this image before recording a citation."),
         }
         if region:
             out["region"] = reg_seg
         out.update(links)
         out = {k: v for k, v in out.items() if v is not None}
         if return_base64:
-            out["data_uri"] = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+            out["data_uri"] = f"data:{ctype};base64," + base64.b64encode(data).decode("ascii")
         return out
