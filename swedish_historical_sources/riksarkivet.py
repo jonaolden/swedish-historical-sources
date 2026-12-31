@@ -355,42 +355,12 @@ class RiksarkivetMixin:
         sort: str = "relevance", limit: int = 10, offset: int = 0,
         max_snippets: int = 3, exclude_cited: bool = False,
         expand_spelling: bool = False, topic: Optional[str] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search Riksarkivet archives and AI-transcribed documents (source='riksarkivet').
-
-        Use `transcribed_text` to search inside AI-transcribed handwritten
-        material (court records, protocols, registers, letters).  This forces
-        only_digitised_materials=true as required by Riksarkivet, and returns
-        snippets with coordinates plus the IIIF manifest for verifying the
-        page via ra_get_page_image().  `q` searches archive metadata (`text`);
-        `name` and `place` are metadata filters; they can be combined.
-        Riksarkivet's open material is generally older than 110 years and
-        GDPR-reviewed; the API is beta.  Transcriptions are automatic and
-        contain errors, so always inspect the page image before quoting.
-
-        Args:
-          q: free-text metadata search (mapped to API `text`).
-          transcribed_text: free-text search in AI-transcribed handwritten
-             documents; use historical spelling variants and wildcards.
-          name: free-text search on person/actor names.
-          place: free-text search on place names (e.g. 'Stockholm').
-          from_year / to_year: optional integer year limits.
-          only_digitised: restrict to digitised material (automatically true
-             when transcribed_text is used).
-          object_type: optional facet, e.g. Record, RecordSet, Agent,
-             Register, Topography.
-          sort: relevance, time_asc, time_desc, alpha_asc, alpha_desc.
-          limit: 1-50 results; offset for paging; max_snippets: 1-10
-             transcribed snippets per hit.
-          exclude_cited: when True, omit snippets/pages already recorded in the
-             whole citation ledger (all chats); records left with no uncited
-             snippets are omitted, and metadata-only results whose exact
-             page_url is already cited are omitted. Scans extra API results to
-             fill `limit`. Use after earlier searches to surface only new pages.
-             Default False.
-        Returns results with source='riksarkivet', archive hierarchy,
-        reference_code, page_url/markdown_link, iiif_manifest, and snippet
-        coordinates/page links.  Use ra_get_page_image(manifest_url, page_id).
+        """Search Riksarkivet archive metadata or AI-transcribed handwritten documents.
+        transcribed_text searches transcriptions (forces digitised); q/name/place filter
+        metadata. Supports years, object_type, sort, limit/offset, max_snippets.
+        detail='summary' gives triage cards; use ra_get_page_text()/ra_get_page_image().
         """
         q = (q or "").strip()
         transcribed_text = (transcribed_text or "").strip()
@@ -399,6 +369,7 @@ class RiksarkivetMixin:
         if not any((q, transcribed_text, name, place)):
             return {"ok": False, "source": "riksarkivet",
                     "error": "provide at least one of q, transcribed_text, name or place"}
+        mode = self._resolve_detail(detail)
         try:
             limit = max(1, min(50, int(limit)))
             offset = max(0, int(offset))
@@ -559,19 +530,23 @@ class RiksarkivetMixin:
         if warning:
             out["warning"] = warning
         out["query"] = {k: v for k, v in out["query"].items() if v is not None}
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use ra_get_page_text('<iiif_manifest>', '<page_id>') or "
+                    "ra_get_page_image() on relevant records."
+                ),
+            )
         return out
 
     async def ra_get_page_text(
         self, manifest_url: str, page: Union[int, str],
         include_lines: bool = False,
     ) -> Dict[str, Any]:
-        """Fetch and parse the full ALTO XML transcription for one Riksarkivet page.
-
-        Returns the complete page text plus page/source_reference/rights and
-        viewer links.  With include_lines=True, also returns `lines` with
-        {text, xywh} for every ALTO TextLine; pass a line's xywh (or a
-        [ulx, uly, lrx, lry] highlight) as `region` to ra_get_page_image() to
-        fetch a tightly cropped IIIF strip for visual verification.
+        """Fetch the full ALTO XML transcription for one Riksarkivet page.
+        Returns page text, source_reference, rights and viewer links; include_lines=True
+        adds {text, xywh} lines usable as region in ra_get_page_image().
         """
         idx = await self._ara_manifest_index(manifest_url)
         if not idx.get("ok"):
@@ -670,24 +645,10 @@ class RiksarkivetMixin:
         region: Optional[str] = None,
         padding: int = 120,
     ) -> Dict[str, Any]:
-        """Download a Riksarkivet page image via its IIIF manifest (source='riksarkivet').
-
-        `manifest_url` is the iiif_manifest returned by ra_search (e.g.
-        'https://lbiiif.riksarkivet.se/arkis!A0068663/manifest').  `page` is
-        either a 1-based canvas number or the page id from a snippet (e.g.
-        '_00018' or 'A0068663_00018').  `width` is 200-2000 px.
-        `region` crops with the IIIF Image API: pass 'ulx,uly,w,h' (e.g. a
-        line's xywh from ra_get_page_text(include_lines=True)), or
-        '[ulx,uly,lrx,lry]' from ra_search highlights, or 'full';
-        `padding` adds pixels of context around the region.
-
-        The small manifest index is cached in the KB/RA cache.  By default
-        return_base64=True returns a data_uri for display as an image in chat;
-        image_url, image_markdown, viewer page_url/markdown_link, source
-        reference, rights and ALTO URL are included.  If Riksarkivet returns
-        403 (restricted scan), the error still carries the viewer link and
-        rights metadata.  Always verify the AI transcription against this
-        page image before recording a citation.
+        """Download one Riksarkivet page image via IIIF manifest (source='riksarkivet').
+        manifest_url from ra_search; page is canvas number or page id; width 200-2000;
+        region: 'ulx,uly,w,h' or '[ulx,uly,lrx,lry]'. Returns inline image and links;
+        verify AI transcriptions on the page image before citing.
         """
         try:
             width = max(200, min(2000, int(width)))

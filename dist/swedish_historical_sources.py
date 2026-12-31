@@ -66,6 +66,8 @@ import json
 import os
 import posixpath
 import re
+import sqlite3
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -94,6 +96,7 @@ try:
         ra_min_interval_s: float = 1.05
         default_min_interval_s: float = 0.20
         max_retries: int = 2
+        default_search_detail: str = "full"
 except Exception:  # pydantic not available
     class Valves:  # type: ignore
         base_url = "https://red.litteraturbanken.se/api"
@@ -105,6 +108,7 @@ except Exception:  # pydantic not available
         ra_min_interval_s = 1.05
         default_min_interval_s = 0.20
         max_retries = 2
+        default_search_detail = "full"
 
 
 # Pre-1906 Swedish orthographic variants for historical search expansion.
@@ -121,6 +125,104 @@ _SWE_ORTHO_RULES: List[Tuple[str, str]] = [
 
 class CommonMixin:
     """Shared HTTP, cache-path and text/link helpers used by all sources."""
+
+    _SUMMARY_ITEM_KEYS = (
+        "source", "dataset", "work_key", "work_id", "package_id", "id", "dok_id",
+        "title", "author", "author_id", "publication", "year", "year_from",
+        "year_to", "date", "from_time", "to_time", "place", "parish", "county",
+        "item_type", "document_type", "repository", "shelfmark", "resource",
+        "baseform", "reference_code", "match_count", "matched_pages",
+        "page", "pages", "iiif_manifest", "page_url", "site_url",
+    )
+
+    def _resolve_detail(
+        self, detail: Optional[str], default: Optional[str] = None,
+    ) -> str:
+        raw = detail if detail is not None else (
+            default if default is not None
+            else getattr(self.valves, "default_search_detail", "full")
+        )
+        mode = str(raw or "full").strip().lower()
+        if mode in ("compact", "meta", "metadata", "brief", "triage"):
+            return "summary"
+        return "summary" if mode == "summary" else "full"
+
+    @classmethod
+    def _compact_item(cls, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Reduce a normalized hit to high-signal triage metadata."""
+        if not isinstance(item, dict):
+            return item
+        out: Dict[str, Any] = {}
+        for k in cls._SUMMARY_ITEM_KEYS:
+            v = item.get(k)
+            if v is not None and v != "" and v != []:
+                out[k] = v
+
+        # Keep only one URL during triage (prefer page_url over site_url)
+        if "page_url" in out and "site_url" in out:
+            out.pop("site_url", None)
+
+        # Collapse RA archive hierarchy into a compact breadcrumb
+        if isinstance(item.get("archive"), list) and item["archive"]:
+            out["archive"] = " / ".join(str(x) for x in item["archive"][:3])
+
+        # Derive match_count and matched_pages from snippets without keeping snippet text
+        snippets = item.get("snippets")
+        if isinstance(snippets, list) and snippets:
+            if "match_count" not in out:
+                out["match_count"] = int(item.get("snippet_count") or len(snippets))
+            if "matched_pages" not in out:
+                pages: List[str] = []
+                for sn in snippets:
+                    if not isinstance(sn, dict):
+                        continue
+                    if sn.get("page") is not None:
+                        p = str(sn["page"])
+                        if p not in pages:
+                            pages.append(p)
+                    for p_obj in sn.get("pages") or []:
+                        if isinstance(p_obj, dict) and p_obj.get("id"):
+                            pid = str(p_obj["id"])
+                            if pid not in pages:
+                                pages.append(pid)
+                if pages:
+                    out["matched_pages"] = pages[:10]
+        elif item.get("snippet_count") is not None and "match_count" not in out:
+            out["match_count"] = item["snippet_count"]
+
+        # Keep a short gloss for Karp dictionary entries (unusable without a definition)
+        if item.get("lexicon") and item.get("definition"):
+            defn = str(item["definition"])
+            out["definition"] = defn[:140] + ("…" if len(defn) > 140 else "")
+
+        return out
+
+    @classmethod
+    def _compact_response(
+        cls, payload: Dict[str, Any], drill_down_hint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Strip verbose boilerplate and compact results for Stage-1 triage."""
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return payload
+        out = dict(payload)
+        out["detail"] = "summary"
+        if isinstance(out.get("results"), list):
+            out["results"] = [cls._compact_item(x) for x in out["results"]]
+        for drop_key in (
+            "note", "newspaper_coverage_note", "search_url",
+            "available_datasets", "available_works", "resources",
+        ):
+            out.pop(drop_key, None)
+        # Korp: replace 40-60 item corpora list with count + non-zero corpus_hits
+        if isinstance(out.get("corpora"), list):
+            out["corpora_count"] = len(out.pop("corpora"))
+        if isinstance(out.get("corpus_hits"), dict):
+            out["corpus_hits"] = {
+                k: v for k, v in out["corpus_hits"].items() if v
+            }
+        if drill_down_hint:
+            out["next_step"] = drill_down_hint
+        return out
 
     # plumbing
     def _root(self) -> str:
@@ -414,6 +516,8 @@ class CommonMixin:
         "litteraturbanken.se",
         "kulturarvsdata.se",
         "isof.se",
+        "manuscripta.se",
+        "alvin-portal.org",
     )
 
     @classmethod
@@ -444,18 +548,10 @@ class CommonMixin:
     async def fetch_scan_image(
         self, url: str, alt: Optional[str] = None, return_base64: bool = True,
     ) -> Dict[str, Any]:
-        """Download a public scan/image URL from an allowlisted heritage host.
-
-        Use this for page scans and facsimiles outside the LB/KB/Riksarkivet
-        helpers, e.g. Internet Archive page JPEGs, Projekt Runeberg facsimiles,
-        or public IIIF images on kb.se/riksarkivet.se.  The URL host must end
-        with archive.org, archivelab.org, runeberg.org, kb.se,
-        riksarkivet.se, litteraturbanken.se, kulturarvsdata.se or isof.se.
-
-        By default the image is returned inline via data_uri and cached under
-        the image cache; image_markdown can be embedded in the final reply.
-        Do NOT pass image_url to display_file.  Verify quotations against the
-        image before recording a citation.
+        """Download an allowlisted public scan/image URL and return it inline.
+        Hosts: archive.org, runeberg.org, kb.se, riksarkivet.se, litteraturbanken.se,
+        kulturarvsdata.se, isof.se, manuscripta.se, alvin-portal.org. Inline data_uri
+        is already attached; embed image_markdown and verify quotations on it.
         """
         url = (url or "").strip()
         if not url:
@@ -812,6 +908,15 @@ KB_GENRE_ALIASES = {
     "poster": "Affischer",
     "posters": "Affischer",
 }
+KB_RIKSDAGSTRYCK_URL = "https://riksdagstryck.kb.se"
+KB_RIKSDAG_ESTATES = {
+    "adel": "Ridderskapet och Adeln",
+    "prast": "Prästeståndet",
+    "borgare": "Borgareståndet",
+    "bonde": "Bondeståndet",
+    "forsta_kammaren": "Första kammaren",
+    "andra_kammaren": "Andra kammaren",
+}
 
 
 class KBMixin:
@@ -1015,53 +1120,30 @@ class KBMixin:
         sort: str = "relevance", limit: int = 10, offset: int = 0,
         snippets: int = 5, exclude_cited: bool = False,
         expand_spelling: bool = False, topic: Optional[str] = None,
+        preset: Optional[str] = None, detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search KB Digitalt / data.kb.se (digitized literature, newspapers, collections).
-
-        This is the KB source in this tool (source='kb').  One API covers KB's
-        digitized collections (early printed books, fiction, manuscripts, maps,
-        portraits, posters, photographs, official publications) and digitized
-        Swedish newspapers.  Use `level='page'` (default) to find mentions with
-        OCR snippets and a direct link to the cited page; use `level='work'` to
-        find whole works/objects by metadata (useful for images, maps, etc.).
-        For a known package use kb_search_content() and kb_get_page_image().
-
-        Coverage: the open API contains digitized newspapers 1645-1876.
-        Newspapers 1877 to about 1926 are searchable/viewable page by page on
-        tidningar.kb.se but are not in this open API; younger material is
-        restricted.  Later-date newspaper searches include a tidningar search
-        URL in the result.  OCR of historical print contains errors; verify
-        quotations on the page image before recording a citation.
-
-        Args:
-          q: query string; KB supports AND/OR/NOT, "exact phrase" and
-             wildcards where indexed.  Try historical spelling variants.
-          level: 'page' (default, page-level full text + snippets) or 'work'
-             (package-level works/objects, e.g. portraits/photos/maps).
-          media: optional genre filter, e.g. 'Dagstidningar', 'Skönlitteratur',
-             'Handskrifter', 'Porträtt', 'Kartor', 'Teckningar', 'Affischer';
-             aliases like 'newspapers', 'literature', 'manuscripts', 'portraits'
-             are accepted.
-          publication: optional exact newspaper/periodical title filter, e.g.
-             'Stockholms Posten (Online)'.
-          field: optional metadata field: title, contribution, or subject.
-          from_date / to_date: year or ISO date; YYYY becomes YYYY-01-01 /
-             YYYY-12-31.
-          sort: relevance, date_asc, date_desc, title_asc, title_desc, random.
-          limit: 1-50 results; offset for paging; snippets: fragments per page
-             (1-10).
-          exclude_cited: when True (with level='page'), omit page results whose
-             page is already recorded in the whole citation ledger (all chats);
-             scans extra API results to fill `limit`. Use after earlier searches
-             to surface only new pages. Default False. Work-level search returns
-             packages, not pages, and is not page-filtered.
-        Every result carries source='kb', package_id, page_url/markdown_link
-        (direct to the cited page), image_url and OCR snippets.
+        """Search KB Digitalt (literature, newspapers, collections; source='kb').
+        level='page' finds OCR mentions; 'work' finds whole publications/objects.
+        media/publication/field/from_date/to_date/sort/preset filter; snippets 1-10;
+        detail='summary' returns triage metadata, 'full' adds OCR snippets.
         """
         q = (q or "").strip()
         if not q:
             return {"ok": False, "source": "kb", "error": "empty query"}
+        mode = self._resolve_detail(detail)
         search_q, expanded_query = self._expand_query_for_search(q, expand_spelling)
+        preset_key = (preset or "").strip().lower()
+        is_riksdagstryck = preset_key == "riksdagstryck" or preset_key.startswith("riksdagstryck:")
+        if is_riksdagstryck:
+            estate_part = preset_key.split(":", 1)[1].strip() if ":" in preset_key else ""
+            estate_phrase = KB_RIKSDAG_ESTATES.get(estate_part)
+            search_q = f'({search_q}) AND "riksdagstryck"'
+            if estate_phrase:
+                search_q += f' AND "{estate_phrase}"'
+            if from_date is None:
+                from_date = "1521"
+            if to_date is None:
+                to_date = "1899"
         level = (level or "page").strip().lower()
         if level not in ("page", "work"):
             return {"ok": False, "source": "kb",
@@ -1077,6 +1159,8 @@ class KBMixin:
         except Exception:
             return {"ok": False, "source": "kb",
                     "error": "limit, offset and snippets must be integers"}
+        if mode == "summary":
+            snips = 1
         genre = None
         if media:
             media_s = str(media).strip()
@@ -1237,17 +1321,25 @@ class KBMixin:
                 tparams["to"] = to_d
             out["tidningar_search_url"] = (KB_TIDNINGAR_URL + "/search?"
                                            + urllib.parse.urlencode(tparams))
+        if is_riksdagstryck:
+            out["preset"] = preset_key
+            out["riksdagstryck_search_url"] = (
+                KB_RIKSDAGSTRYCK_URL + "/?q=" + urllib.parse.quote(q)
+            )
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use kb_search_content('<package_id>', q) for exact matches or "
+                    "kb_get_page_image('<package_id>', page)."
+                ),
+            )
         return out
 
     async def kb_search_content(self, package_id: str, q: str) -> Dict[str, Any]:
-        """Search inside one digitized KB work/issue (IIIF Content Search).
-
-        Use after a kb_search hit to locate exact OCR matches with surrounding
-        context and highlight coordinates (source='kb').  `package_id` is the
-        KB package id (e.g. 'dark-6950142'); `q` is the word or phrase.
-        Returns matches with match/context, xywh coordinates, image service id,
-        and page_url/markdown_link to the page.  This endpoint returns matches
-        only, not the full page text; inspect the page with kb_get_page_image().
+        """Search inside one digitized KB package with IIIF Content Search.
+        Use after kb_search: pass package_id and q; returns exact matches, context,
+        xywh crop coordinates and page links. Inspect pages with kb_get_page_image().
         """
         package_id = (package_id or "").strip()
         q = (q or "").strip()
@@ -1347,21 +1439,10 @@ class KBMixin:
         region: Optional[str] = None,
         padding: int = 120,
     ) -> Dict[str, Any]:
-        """Download one page image from KB Digitalt as JPEG (source='kb').
-
-        `package_id` is the KB package id from kb_search results (e.g.
-        'dark-6950142'); `page` is the 1-based page ordinal in the package
-        (use the `page` field from a hit, not a printed page label).  `part` is
-        normally 1 and is used in the viewer link.  `width` is 200-2000 px.
-        `image_service_id` can override package lookup if already known.
-        `region` crops with the IIIF Image API: pass the xywh string from
-        kb_search_content() (e.g. '100,200,300,50'), or a bracketed string
-        '[ulx,uly,lrx,lry]'; `padding` adds pixels of context around the region.
-
-        By default return_base64=True returns a data_uri that Open WebUI
-        displays as an image in chat; the result also includes image_url,
-        image_markdown (embed in the final answer) and page_url/markdown_link.
-        Verify OCR text on this image before recording a citation.
+        """Download one KB Digitalt page image as JPEG (source='kb').
+        package_id + 1-based page ordinal (or image_service_id); width 200-2000;
+        region: xywh from kb_search_content() or '[ulx,uly,lrx,lry]'.
+        Returns inline data_uri, image_markdown and page_url; verify OCR on the image.
         """
         package_id = (package_id or "").strip()
         if not package_id and not image_service_id:
@@ -1838,41 +1919,24 @@ class LitteraturbankenMixin:
         modernized: Optional[bool] = None, proofread: Optional[bool] = None,
         include_modernized: bool = True, fragments: int = 3,
         exclude_cited: bool = False, topic: Optional[str] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Full-text search across Litteraturbanken works, with snippets.
-
-        This is the best first search for finding sources that mention a person,
-        place or phrase.  Returned snippets include the printed page label when
-        the API provides it, plus `page_url` (a direct link to that page in the
-        LB viewer) and `markdown_link` ready to paste into the final answer.
-        Use markdown_link/page_url for citations so readers can click straight to
-        the cited page.  Use work_ids='lb2389992' to search one work, or
-        authors='KellgrenJH' to restrict to works by that author.
-
-        Args:
-          q: search string (spaces are allowed).
-          limit: number of works to return (1-50).
-          offset: result offset for paging.
-          authors: optional authorid filter (single id or comma-separated).
-          about_authors: optional authorid filter for works about an author.
-          work_ids: optional lbworkid filter (single id or comma-separated).
-          prefix / suffix: allow prefix/suffix word matching.
-          word_form_only: restrict to the exact word form.
-          modernized / proofread: optional boolean flags.
-          include_modernized: include modernized spellings (default true).
-          fragments: snippets per work (1-20).
-          exclude_cited: when True, omit snippets whose page is already recorded
-             in the whole citation ledger (all chats) and omit works left with
-             no uncited snippets; scans extra API results to fill `limit`.
-             Useful after earlier searches to surface only new pages. Default False.
+        """Full-text search across Litteraturbanken works, with page snippets.
+        work_ids/authors/about_authors filter; fragments controls snippets per work (1-20).
+        Use detail='summary' for triage metadata; drill down with search(work_ids=..., detail='full')
+        or fetch_work(). exclude_cited skips recorded pages.
         """
         q = (q or "").strip()
         if not q:
             return {"ok": False, "error": "empty query"}
+        mode = self._resolve_detail(detail)
         limit = max(1, min(50, int(limit)))
         offset = max(0, int(offset))
+        frag_n = max(1, min(20, int(fragments)))
+        if mode == "summary" and not exclude_cited:
+            frag_n = max(frag_n, 10)
         base_params: Dict[str, Any] = {
-            "number_of_fragments": max(1, min(20, int(fragments))),
+            "number_of_fragments": frag_n,
             "include": DEFAULT_INCLUDE,
         }
         if authors:
@@ -2016,6 +2080,14 @@ class LitteraturbankenMixin:
             out["next_offset"] = raw_end if has_more else None
         if warning:
             out["warning"] = warning
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use search(q, work_ids='<work_id>', detail='full') or "
+                    "fetch_work('<work_id>') for relevant works."
+                ),
+            )
         return out
 
     async def query_string(
@@ -2023,16 +2095,9 @@ class LitteraturbankenMixin:
         offset: int = 0, include: Optional[str] = None,
         sort_field: Optional[str] = None, author_aggregation: bool = False,
     ) -> Dict[str, Any]:
-        """Elasticsearch query_string search for fuzzy/wildcard/proximity work.
-
-        Unlike search(), this forwards Lucene syntax.  It returns work metadata,
-        not snippets, so download the chosen work with fetch_work() and read it.
-        Examples:
-          Officerare~2          fuzzy (edit distance 2; catches OCR errors)
-          Fried*                wildcard/prefix
-          "Wier Vier"~3         terms within 3 positions
-          befattning AND officerare
-          name_for_index:Frans* field-scoped
+        """Elasticsearch query_string search for fuzzy, wildcard or proximity work.
+        Unlike search(), it returns metadata only (no snippets); download with fetch_work().
+        Supports Lucene syntax, e.g. 'Officerare~2', 'Fried*', '"Wier Vier"~3'.
         """
         q = (q or "").strip()
         if not q:
@@ -2078,11 +2143,8 @@ class LitteraturbankenMixin:
         limit: int = 25, offset: int = 0, date_field: str = "sort_date.plain",
         order: str = "asc", include: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Find works whose date is inside a year range (inclusive).
-
-        Uses a raw Elasticsearch range query on /query/{doc_types}.  This is
-        the reliable date filter; the old text_filter expression path is not.
-        Example: search_by_date(1780, 1800) gives works printed 1780-1800.
+        """Find works with dates inside a year range (inclusive).
+        Uses an Elasticsearch range query on /query/{doc_types}; e.g. (1780, 1800).
         """
         if int(year_from) > int(year_to):
             return {"ok": False, "error": "year_from must be <= year_to"}
@@ -2152,12 +2214,9 @@ class LitteraturbankenMixin:
         return {k: v for k, v in update.items() if v is not None}
 
     async def get_work_info(self, work_id: str) -> Dict[str, Any]:
-        """Bibliographic metadata, available formats and page information.
-
-        Returns every mediatype record for the work (usually etext, faksimil
-        and/or pdf), including whether an EPUB exists, export formats, page
-        count and faksimil image sizes.  Use fetch_work() for text and
-        get_page_image() for a facsimile page.
+        """Bibliographic metadata, formats and page info for one LB work.
+        Returns mediatype records, EPUB availability, page count and faksimil sizes.
+        Use fetch_work() for text and get_page_image() for a page.
         """
         work_id = (work_id or "").strip()
         if not work_id:
@@ -2245,11 +2304,8 @@ class LitteraturbankenMixin:
         after: Optional[str] = None, show_all: bool = False,
         include: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List catalogue works, optionally by/about an author.
-
-        Cursor pagination: keep the same filters and pass the returned `next`
-        value as `after` for the next page.  With author_id set, about_author
-        chooses works about that person instead of works written by them.
+        """List catalogue works, optionally by (author_id) or about (about_author) a person.
+        Use cursor pagination: pass the returned next value as after with same filters.
         """
         size = max(1, min(1000, int(size)))
         params: Dict[str, Any] = {
@@ -2508,15 +2564,9 @@ class LitteraturbankenMixin:
     async def fetch_work(
         self, work_id: str, prefer: str = "epub", refresh: bool = False,
     ) -> Dict[str, Any]:
-        """Download a whole work as text and cache it for reading/searching.
-
-        work_id: lbworkid, e.g. 'lb2389992'.
-        prefer:  'epub' (default; clean site OPDS route, spine-ordered with
-                 page anchors) or 'txt' (form-encoded API /download fallback).
-        refresh: re-download even if already cached.
-
-        Writes lb_cache/text/<work_id>-etext.txt (with [[page N]] markers when
-        available) so read_cached() and local_search() can use it immediately.
+        """Download and cache one work's text for read_cached()/local_search().
+        work_id: lbworkid (e.g. 'lb2389992'); prefer: 'epub' (default) or 'txt';
+        refresh: re-download. Writes cache text with [[page N]] markers when available.
         """
         work_id = (work_id or "").strip()
         if not work_id:
@@ -2674,11 +2724,8 @@ class LitteraturbankenMixin:
         page: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read a slice of cached text, optionally starting at a printed page.
-
-        Use offset + next_offset to paginate.  Pass page='22' or page='I' to
-        start at that [[page N]] marker instead.  current_page is the nearest
-        printed-page marker at or before the returned text.  The result also
-        includes page_url/markdown_link for opening that page in the LB viewer.
+        Paginate with offset/next_offset, or pass page='22'/'I' to start at that marker.
+        Includes current_page, page_url and markdown_link.
         """
         root = self._root()
         safe_wid = self._safe_id(work_id)
@@ -2722,15 +2769,9 @@ class LitteraturbankenMixin:
         max_edit: int = 2, fold: str = "diacritics", near: Optional[int] = None,
         context_chars: int = 180, max_hits: int = 40,
     ) -> Dict[str, Any]:
-        """Search cached texts offline: diacritic folding, fuzzy, proximity.
-
-        Needs no network.  `fold` is 'none', 'diacritics' (folds é/ü, keeps
-        å/ä/ö distinct) or 'aggressive' (also folds å/ä/ö).  `near` is an
-        optional character span for multi-word matches; None means adjacent.
-        Every hit includes char_offset and printed page so read_cached() can
-        retrieve the exact passage.  Each hit also carries page_url,
-        markdown_link and faksimil_url (when available); use markdown_link in
-        the final answer so citations open directly at the cited page.
+        """Search cached texts offline with diacritic folding, fuzzy and proximity matching.
+        fold: 'none', 'diacritics' or 'aggressive'; near is optional char span.
+        Hits include char_offset, printed page, page_url and markdown_link.
         """
         if fold not in ("none", "diacritics", "aggressive"):
             return {"ok": False, "error": "fold must be none, diacritics or aggressive"}
@@ -2844,22 +2885,10 @@ class LitteraturbankenMixin:
         self, work_id: str, page: Union[int, str], size: int = 4,
         return_base64: bool = True,
     ) -> Dict[str, Any]:
-        """Download one facsimile page as a JPEG for visual verification.
-
-        No PDF renderer is needed: the site's page image endpoint is fetched
-        directly.  `page` may be:
-          * an int: 1-based ordinal in the faksimil page list, or
-          * a string: the exact printed page label (e.g. 'I', '22', 'iv').
-        `size` is 1-5 (default 4; larger is clearer but more tokens/bytes).
-
-        By default return_base64=True: in OpenWebUI the data_uri is extracted
-        automatically and displayed as an image in the chat (the model sees
-        only [image], not the base64 text).  The result also includes
-        `image_markdown` for embedding the public image URL in a final answer,
-        and `page_url`/`markdown_link` for opening the page on Litteraturbanken.
-        When an image supports the answer, include image_markdown in the final
-        reply next to the citation.  Set return_base64=False only when you
-        explicitly do not want an image attached to the tool result.
+        """Download one Litteraturbanken facsimile page as JPEG for visual verification.
+        page: 1-based int ordinal or printed page label ('I', '22'); size: 1-5.
+        Returns inline data_uri (unless return_base64=False), image_markdown and page_url.
+        Verify quotations on the image before recording a citation.
         """
         work_id = (work_id or "").strip()
         if not work_id:
@@ -3084,14 +3113,8 @@ class LitteraturbankenMixin:
         external: bool = True,
     ) -> Dict[str, Any]:
         """Resolve a personal name across LB, Libris XL and Wikidata.
-
-        The fast local pass matches LB authority records (exact, partial, then
-        fuzzy edit distance <= 2) and returns birth/death dates, alternate
-        names, Wikidata id and SBL/SKBL/SoL/BLF links.  With external=True
-        (default) it also queries Libris XL and Wikidata concurrently and maps
-        Wikidata identifiers to SBL (P3217), SKBL (P4963), Litteraturbanken
-        (P5101), SELIBR/Libris (P906), Alvin (P6821), Riksarkivet NAD (P5324)
-        and K-samsök (P1260), plus deterministic Runeberg/SBL link-outs.
+        Returns candidates with dates, variants, Wikidata id and SBL/SKBL/LB/Alvin/NAD
+        links; external=True (default) also queries Libris XL and Wikidata.
         """
         name = (name or "").strip()
         if not name:
@@ -3598,42 +3621,12 @@ class RiksarkivetMixin:
         sort: str = "relevance", limit: int = 10, offset: int = 0,
         max_snippets: int = 3, exclude_cited: bool = False,
         expand_spelling: bool = False, topic: Optional[str] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search Riksarkivet archives and AI-transcribed documents (source='riksarkivet').
-
-        Use `transcribed_text` to search inside AI-transcribed handwritten
-        material (court records, protocols, registers, letters).  This forces
-        only_digitised_materials=true as required by Riksarkivet, and returns
-        snippets with coordinates plus the IIIF manifest for verifying the
-        page via ra_get_page_image().  `q` searches archive metadata (`text`);
-        `name` and `place` are metadata filters; they can be combined.
-        Riksarkivet's open material is generally older than 110 years and
-        GDPR-reviewed; the API is beta.  Transcriptions are automatic and
-        contain errors, so always inspect the page image before quoting.
-
-        Args:
-          q: free-text metadata search (mapped to API `text`).
-          transcribed_text: free-text search in AI-transcribed handwritten
-             documents; use historical spelling variants and wildcards.
-          name: free-text search on person/actor names.
-          place: free-text search on place names (e.g. 'Stockholm').
-          from_year / to_year: optional integer year limits.
-          only_digitised: restrict to digitised material (automatically true
-             when transcribed_text is used).
-          object_type: optional facet, e.g. Record, RecordSet, Agent,
-             Register, Topography.
-          sort: relevance, time_asc, time_desc, alpha_asc, alpha_desc.
-          limit: 1-50 results; offset for paging; max_snippets: 1-10
-             transcribed snippets per hit.
-          exclude_cited: when True, omit snippets/pages already recorded in the
-             whole citation ledger (all chats); records left with no uncited
-             snippets are omitted, and metadata-only results whose exact
-             page_url is already cited are omitted. Scans extra API results to
-             fill `limit`. Use after earlier searches to surface only new pages.
-             Default False.
-        Returns results with source='riksarkivet', archive hierarchy,
-        reference_code, page_url/markdown_link, iiif_manifest, and snippet
-        coordinates/page links.  Use ra_get_page_image(manifest_url, page_id).
+        """Search Riksarkivet archive metadata or AI-transcribed handwritten documents.
+        transcribed_text searches transcriptions (forces digitised); q/name/place filter
+        metadata. Supports years, object_type, sort, limit/offset, max_snippets.
+        detail='summary' gives triage cards; use ra_get_page_text()/ra_get_page_image().
         """
         q = (q or "").strip()
         transcribed_text = (transcribed_text or "").strip()
@@ -3642,6 +3635,7 @@ class RiksarkivetMixin:
         if not any((q, transcribed_text, name, place)):
             return {"ok": False, "source": "riksarkivet",
                     "error": "provide at least one of q, transcribed_text, name or place"}
+        mode = self._resolve_detail(detail)
         try:
             limit = max(1, min(50, int(limit)))
             offset = max(0, int(offset))
@@ -3802,19 +3796,23 @@ class RiksarkivetMixin:
         if warning:
             out["warning"] = warning
         out["query"] = {k: v for k, v in out["query"].items() if v is not None}
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use ra_get_page_text('<iiif_manifest>', '<page_id>') or "
+                    "ra_get_page_image() on relevant records."
+                ),
+            )
         return out
 
     async def ra_get_page_text(
         self, manifest_url: str, page: Union[int, str],
         include_lines: bool = False,
     ) -> Dict[str, Any]:
-        """Fetch and parse the full ALTO XML transcription for one Riksarkivet page.
-
-        Returns the complete page text plus page/source_reference/rights and
-        viewer links.  With include_lines=True, also returns `lines` with
-        {text, xywh} for every ALTO TextLine; pass a line's xywh (or a
-        [ulx, uly, lrx, lry] highlight) as `region` to ra_get_page_image() to
-        fetch a tightly cropped IIIF strip for visual verification.
+        """Fetch the full ALTO XML transcription for one Riksarkivet page.
+        Returns page text, source_reference, rights and viewer links; include_lines=True
+        adds {text, xywh} lines usable as region in ra_get_page_image().
         """
         idx = await self._ara_manifest_index(manifest_url)
         if not idx.get("ok"):
@@ -3913,24 +3911,10 @@ class RiksarkivetMixin:
         region: Optional[str] = None,
         padding: int = 120,
     ) -> Dict[str, Any]:
-        """Download a Riksarkivet page image via its IIIF manifest (source='riksarkivet').
-
-        `manifest_url` is the iiif_manifest returned by ra_search (e.g.
-        'https://lbiiif.riksarkivet.se/arkis!A0068663/manifest').  `page` is
-        either a 1-based canvas number or the page id from a snippet (e.g.
-        '_00018' or 'A0068663_00018').  `width` is 200-2000 px.
-        `region` crops with the IIIF Image API: pass 'ulx,uly,w,h' (e.g. a
-        line's xywh from ra_get_page_text(include_lines=True)), or
-        '[ulx,uly,lrx,lry]' from ra_search highlights, or 'full';
-        `padding` adds pixels of context around the region.
-
-        The small manifest index is cached in the KB/RA cache.  By default
-        return_base64=True returns a data_uri for display as an image in chat;
-        image_url, image_markdown, viewer page_url/markdown_link, source
-        reference, rights and ALTO URL are included.  If Riksarkivet returns
-        403 (restricted scan), the error still carries the viewer link and
-        rights metadata.  Always verify the AI transcription against this
-        page image before recording a citation.
+        """Download one Riksarkivet page image via IIIF manifest (source='riksarkivet').
+        manifest_url from ra_search; page is canvas number or page id; width 200-2000;
+        region: 'ulx,uly,w,h' or '[ulx,uly,lrx,lry]'. Returns inline image and links;
+        verify AI transcriptions on the page image before citing.
         """
         try:
             width = max(200, min(2000, int(width)))
@@ -4204,6 +4188,9 @@ class CitationMixin:
                 "isof": set(),
                 "ksamsok": set(),
                 "riksdagen": set(),
+                "manuscripta": set(),
+                "runeberg": set(),
+                "registers": set(),
             },
             "entries": 0,
         }
@@ -4366,24 +4353,9 @@ class CitationMixin:
         status: str = "cited", topic: Optional[str] = None,
         reference_code: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Persist a verified quotation from any supported source.
-
-        `source` is 'litteraturbanken' (default), 'kb', 'riksarkivet', or a
-        newer source such as 'ksamsok', 'isof', 'riksdagen', 'sprakbanken' or
-        'alvin'.  `work_id` is the source-specific id: LB lbworkid, KB package
-        id (e.g. dark-6950142), Riksarkivet record/canvas id, or another
-        source's persistent id.  Pass `source_url` from a result's page_url
-        (optionally `title` and `page`) so the citation is clickable.  Write
-        only after reading the passage or inspecting the page image; set
-        verified_against to the image path when visually checked.
-
-        `status='dismissed'` records a known false-positive/namesake page: it
-        is skipped by future exclude_cited searches (just like cited pages)
-        but omitted from list_citations()/export_citations() bibliographies.
-        `topic` scopes exclude_cited when desired, and `reference_code` stores
-        Riksarkivet Källhänvisning, Alvin URN:NBN, K-samsök URI or Riksdagen
-        dok_id.  Duplicate (source, work_id, page, quote, status) records are
-        not appended twice.
+        """Persist a verified quotation from any supported source in citations.jsonl.
+        Pass source, work_id, quote, page/source_url/title; status='dismissed' marks a
+        known false positive; topic scopes exclude_cited. Record only after verification.
         """
         source = (source or "litteraturbanken").strip().lower()
         status = (status or "cited").strip().lower()
@@ -4464,14 +4436,9 @@ class CitationMixin:
         self, work_id: Optional[str] = None, limit: int = 50,
         source: Optional[str] = None, status: Optional[str] = "cited",
     ) -> Dict[str, Any]:
-        """Read back the citation ledger, optionally filtered to one work/source.
-
-        `source` filters to a source tag; old entries without a source tag are
-        treated as Litteraturbanken.  `status` defaults to 'cited' so dismissed
-        false-positive pages stay out of bibliographies; pass status='all' (or
-        None) to include dismissed entries, or status='dismissed' for only
-        those.  LB entries missing page_url/markdown_link are enriched when
-        possible.
+        """Read the citation ledger, optionally filtered by source or work_id.
+        status='cited' (default) omits dismissed false positives; 'all' or 'dismissed'
+        selects accordingly. Returns ledger entries with links and reference codes.
         """
         path = os.path.join(self._root(), "citations.jsonl")
         if not os.path.exists(path):
@@ -4569,7 +4536,7 @@ class CitationMixin:
         if fmt == "csl":
             items = [{
                 "id": f"{r['source']}:{r.get('work_id')}:{i}",
-                "type": "manuscript" if r["source"] in ("riksarkivet", "alvin") else "document",
+                "type": "manuscript" if r["source"] in ("riksarkivet", "alvin", "manuscripta") else "document",
                 "title": r.get("work_title") or r.get("work_id"),
                 "page": r.get("page"),
                 "URL": r.get("page_url"),
@@ -4885,18 +4852,11 @@ class KSamsokMixin:
         has_image: bool = False, bbox_wgs84: Optional[str] = None,
         limit: int = 10, offset: int = 0, exclude_cited: bool = False,
         object_id: Optional[str] = None, relation: Optional[str] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search K-samsök / SOCH for museum objects, photos, buildings and sites.
-
-        `q` is free text (CQL text match); optional `place`, `item_type`,
-        `has_image=True` and `bbox_wgs84` ('minLon minLat maxLon maxLat')
-        narrow the search.  `limit` is 1-500 and `offset` skips records.
-        Results carry work_id = persistent kulturarvsdata.se URI, title,
-        description/snippet, thumbnail_url/image_url, license, page_url and
-        markdown_link.  With exclude_cited=True records already recorded in
-        citations.jsonl (source='ksamsok') are skipped.  Pass `object_id` to
-        look up relations (e.g. relation='isVisualizedBy' linked photographs
-        or sameAs references) instead of searching.
+        """Search K-samsök / SOCH museum objects, photos, buildings and sites.
+        q is free text; filters: place, item_type, has_image, bbox_wgs84, limit/offset.
+        Pass object_id to fetch relations instead of searching. detail='summary'|'full'.
         """
         if object_id:
             params: Dict[str, Any] = {
@@ -4923,6 +4883,7 @@ class KSamsokMixin:
         q = (q or "").strip()
         if not q:
             return {"ok": False, "source": "ksamsok", "error": "q or object_id is required"}
+        mode = self._resolve_detail(detail)
         try:
             limit = max(1, min(500, int(limit)))
             offset = max(0, int(offset))
@@ -4997,6 +4958,14 @@ class KSamsokMixin:
         if cited is not None:
             out["exclude_cited"] = True
             out["excluded_cited"] = excluded
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use ksamsok_search('', object_id='<work_id>') for relations "
+                    "or open page_url for the full record."
+                ),
+            )
         return out
 
 # ------------------------------------------------------------------
@@ -5182,20 +5151,26 @@ class ISOFMixin:
         return {k: v for k, v in out.items() if v is not None}
 
     async def isof_search(
-        self, q: str, dataset: str = "placenames", parish: Optional[str] = None,
+        self, q: str = "", dataset: str = "placenames", parish: Optional[str] = None,
         limit: int = 10, offset: int = 0, exclude_cited: bool = False,
+        detail: Optional[str] = None, place_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Search ISOF's Ortnamnsregistret place names or Sägenkartan folklore.
-
-        `dataset='placenames'` (default) queries the place-name register
-        (~3.7M index cards) and enriches each hit with its basis/index cards
-        (evidence year, archive card text and direct card-image URLs).
-        `dataset='folklore'` (or 'sagenkartan') queries the folklore records
-        and returns full text, places with coordinates, year and links to
-        sagenkartan.isof.se.  `parish` filters placenames by parish name/id.
-        With exclude_cited=True already-recorded items (source='isof') are
-        skipped.  Both APIs are open JSON under CC BY.
+        """Search ISOF place-name index cards (dataset='placenames') or folklore.
+        placenames returns place metadata; use isof_search(place_id=<id>) to fetch cards.
+        folklore returns full texts; parish filters placenames; exclude_cited skips recorded items.
+        detail='summary' (default triage card) or 'full' (index cards / full texts).
         """
+        # Stage-2 targeted drill-down: fetch index cards for one chosen place_id
+        if place_id is not None and not (q or "").strip():
+            cards = await self._isof_place_cards(place_id, limit=max(8, int(limit)))
+            url = ISOF_ORTNAMN_SITE_URL + urllib.parse.quote(str(place_id), safe="")
+            out = {
+                "ok": True, "source": "isof", "dataset": "placenames",
+                "id": place_id, "work_id": f"placename:{place_id}",
+                "card_count": len(cards), "cards": cards,
+            }
+            out.update(self._make_link(url, f"Ortnamn {place_id}"))
+            return out
         q = (q or "").strip()
         if not q:
             return {"ok": False, "source": "isof", "error": "empty query"}
@@ -5205,6 +5180,7 @@ class ISOFMixin:
         except Exception:
             return {"ok": False, "source": "isof",
                     "error": "limit and offset must be integers"}
+        mode = self._resolve_detail(detail)
         ds = (dataset or "placenames").strip().lower()
         cited = self._cited_index() if exclude_cited else None
         cited_n = len((cited.get("generic_keys") or {}).get("isof") or ()) if cited else 0
@@ -5245,7 +5221,7 @@ class ISOFMixin:
                 if len(normalized) >= limit:
                     continue
                 normalized.append(item)
-            if normalized:
+            if normalized and mode == "full":
                 cards_list = await asyncio.gather(
                     *(self._isof_place_cards(item.get("id")) for item in normalized),
                     return_exceptions=True,
@@ -5273,6 +5249,14 @@ class ISOFMixin:
             if cited is not None:
                 out["exclude_cited"] = True
                 out["excluded_cited"] = excluded
+            if mode == "summary":
+                return self._compact_response(
+                    out,
+                    drill_down_hint=(
+                        "Use isof_search(place_id=<id>) to fetch scanned index "
+                        "cards for a relevant place."
+                    ),
+                )
             return out
 
         if ds in ("folklore", "sagenkartan", "sägner", "sagner", "sagen"):
@@ -5337,6 +5321,11 @@ class ISOFMixin:
             if cited is not None:
                 out["exclude_cited"] = True
                 out["excluded_cited"] = excluded
+            if mode == "summary":
+                return self._compact_response(
+                    out,
+                    drill_down_hint="Re-run with detail='full' to read full folklore texts.",
+                )
             return out
 
         return {"ok": False, "source": "isof",
@@ -5436,17 +5425,11 @@ class RiksdagenMixin:
         limit: int = 10, offset: int = 0, exclude_cited: bool = False,
         dok_id: Optional[str] = None, include_text: bool = False,
         from_year: Optional[int] = None, to_year: Optional[int] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search Riksdagen's open data (protocols, motions, propositions, SOU).
-
-        `q` is the full-text search term; optional `doktyp` filters document
-        type ('prot', 'mot', 'prop', 'sou', 'sfs', ...), and `from_date` /
-        `to_date` accept YYYY or YYYY-MM-DD.  Results carry work_id=dok_id,
-        title, reference_code (beteckning/rm), date, snippet and page_url.
-        With include_text=True the plain-text document is fetched for each
-        returned hit (text_preview).  Pass only `dok_id` to read one document's
-        plain text directly.  With exclude_cited=True documents already in
-        citations.jsonl (source='riksdagen') are skipped.
+        """Search Riksdagen open data (protocols, motions, propositions, SOU).
+        q is full text; doktyp/from_date/to_date filter; include_text adds previews.
+        Pass dok_id alone to read one document's text; detail='summary' triages hits.
         """
         if dok_id and not (q or "").strip():
             res = await self._riksdagen_fetch_text(str(dok_id).strip())
@@ -5465,6 +5448,7 @@ class RiksdagenMixin:
         except Exception:
             return {"ok": False, "source": "riksdagen",
                     "error": "limit and offset must be integers"}
+        mode = self._resolve_detail(detail)
         cited = self._cited_index() if exclude_cited else None
         fetch_n = limit
         if cited is not None:
@@ -5551,6 +5535,14 @@ class RiksdagenMixin:
         if cited is not None:
             out["exclude_cited"] = True
             out["excluded_cited"] = excluded
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use riksdagen_search(dok_id='<dok_id>') to read the full "
+                    "plain text."
+                ),
+            )
         return out
 
 # ------------------------------------------------------------------
@@ -5571,13 +5563,27 @@ SPRAAKBANKEN_KORP_PREFERRED = [
     "KUBHIST2-POSTTIDNINGAR-1700",
     "SDHK-SVENSKA",
 ]
+SPRAAKBANKEN_KORP_PRESETS: Dict[str, Tuple[Tuple[str, ...], int]] = {
+    "kubhist2": (("KUBHIST2-",), 40),
+    "kubhist2_stockholm": (
+        (
+            "KUBHIST2-AFTONBLADET",
+            "KUBHIST2-DAGENSNYHETER",
+            "KUBHIST2-POSTOCHINRIKES",
+            "KUBHIST2-POSTTIDNINGAR",
+            "KUBHIST2-STOCKHOLMS",
+        ),
+        40,
+    ),
+    "fsv": (("FSV-", "FORNSVENSKA"), 60),
+}
 
 
 class SprakbankenMixin:
     """Historical dictionary and corpus searches via Språkbanken Text."""
 
-    async def _korp_corpora(self, force: bool = False) -> List[str]:
-        path = os.path.join(self._root(), "meta", "korp_corpora.json")
+    async def _korp_all_corpora(self, force: bool = False) -> List[str]:
+        path = os.path.join(self._root(), "meta", "korp_all_corpora.json")
         if os.path.exists(path) and not force:
             try:
                 with open(path, "r", encoding="utf-8") as fh:
@@ -5590,7 +5596,58 @@ class SprakbankenMixin:
         if not r.get("ok"):
             return []
         payload = r.get("data") if isinstance(r.get("data"), dict) else {}
-        available = [str(c) for c in (payload.get("corpora") or []) if isinstance(c, str)]
+        available = sorted(
+            str(c) for c in (payload.get("corpora") or []) if isinstance(c, str)
+        )
+        if available:
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(available, fh, ensure_ascii=False)
+            except Exception:
+                pass
+        return available
+
+    async def _korp_corpora(
+        self,
+        force: bool = False,
+        preset: Optional[str] = None,
+        from_year: Optional[int] = None,
+        to_year: Optional[int] = None,
+    ) -> List[str]:
+        preset_key = (preset or "").strip().lower()
+        if preset_key:
+            spec = SPRAAKBANKEN_KORP_PRESETS.get(preset_key)
+            if not spec:
+                return []
+            prefixes, max_n = spec
+            available = await self._korp_all_corpora(force=force)
+            matched = [c for c in available if c.upper().startswith(prefixes)]
+            if (from_year is not None or to_year is not None) and preset_key.startswith("kubhist2"):
+                filtered: List[str] = []
+                for cid in matched:
+                    tail = cid.rsplit("-", 1)[-1]
+                    if tail.isdigit() and len(tail) == 4:
+                        decade = int(tail)
+                        if from_year is not None and decade + 9 < from_year:
+                            continue
+                        if to_year is not None and decade > to_year:
+                            continue
+                    filtered.append(cid)
+                if filtered:
+                    matched = filtered
+            return matched[:max_n]
+
+        # Default behavior preserved for backward compatibility with meta/korp_corpora.json
+        path = os.path.join(self._root(), "meta", "korp_corpora.json")
+        if os.path.exists(path) and not force:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    cached = json.load(fh)
+                if isinstance(cached, list) and cached:
+                    return [str(x) for x in cached]
+            except Exception:
+                pass
+        available = await self._korp_all_corpora(force=force)
         if not available:
             return []
         selected = [c for c in SPRAAKBANKEN_KORP_PREFERRED if c in available]
@@ -5612,6 +5669,15 @@ class SprakbankenMixin:
         except Exception:
             pass
         return selected
+
+    @staticmethod
+    def _korp_cqp_for_term(term: str) -> str:
+        tokens = [t for t in (term or "").strip().split() if t]
+        parts = []
+        for tok in tokens:
+            esc = tok.replace("\\", "\\\\").replace('"', '\\"')
+            parts.append(f'[word="{esc}" %c]')
+        return " ".join(parts)
 
     def _sprakbanken_entry(self, hit: Dict[str, Any]) -> Dict[str, Any]:
         resource = hit.get("resource")
@@ -5642,9 +5708,11 @@ class SprakbankenMixin:
                 if t and t not in definitions:
                     definitions.append(t)
         baseform = entry.get("baseform")
-        url = (f"{SPRAAKBANKEN_KARP_URL}/entries/"
-               f"{urllib.parse.quote(str(resource or ''), safe='')}/"
-               f"{urllib.parse.quote(str(entry_id or ''), safe='')}")
+        url = (
+            f"{SPRAAKBANKEN_KARP_URL}/entries/"
+            f"{urllib.parse.quote(str(resource or ''), safe='')}/"
+            f"{urllib.parse.quote(str(entry_id or ''), safe='')}"
+        )
         title = baseform or entry.get("lemgram") or entry_id
         out: Dict[str, Any] = {
             "source": "sprakbanken",
@@ -5667,17 +5735,20 @@ class SprakbankenMixin:
             out.update(self._make_link(url, f"{resource}: {title}"))
         return {k: v for k, v in out.items() if v is not None}
 
-    def _sprakbanken_kwic(self, kwic: Dict[str, Any], term: str,
-                          cqp: str) -> Dict[str, Any]:
+    def _sprakbanken_kwic(self, kwic: Dict[str, Any], term: str, cqp: str) -> Dict[str, Any]:
         tokens = [t for t in (kwic.get("tokens") or []) if isinstance(t, dict)]
         words = [str(t.get("word") or "") for t in tokens]
         match = kwic.get("match") if isinstance(kwic.get("match"), dict) else {}
+        structs = kwic.get("structs") if isinstance(kwic.get("structs"), dict) else {}
         start = match.get("start")
         end = match.get("end")
         matched = ""
         snippet = ""
-        if (isinstance(start, int) and isinstance(end, int)
-                and 0 <= start <= end <= len(words)):
+        if (
+            isinstance(start, int)
+            and isinstance(end, int)
+            and 0 <= start <= end <= len(words)
+        ):
             matched = " ".join(words[start:end]).strip()
             before = " ".join(words[:start]).strip()
             after = " ".join(words[end:]).strip()
@@ -5688,18 +5759,22 @@ class SprakbankenMixin:
             snippet = " ".join(words).strip()
         corpus = kwic.get("corpus")
         position = match.get("position")
-        link = ("https://spraakbanken.gu.se/korp/#?"
-                + urllib.parse.urlencode({"corpus": corpus or "", "cqp": cqp}))
+        link = "https://spraakbanken.gu.se/korp/#?" + urllib.parse.urlencode(
+            {"corpus": corpus or "", "cqp": cqp}
+        )
+        date = structs.get("text_date") or structs.get("text_year")
+        doc_title = structs.get("newspaper_title") or structs.get("text_title")
         out: Dict[str, Any] = {
             "source": "sprakbanken",
             "corpus": corpus,
             "work_id": f"korp:{corpus}:{position}",
-            "title": term,
+            "title": doc_title or term,
+            "date": date,
             "match": matched or None,
             "snippet": snippet or None,
             "text": snippet or None,
             "position": position,
-            "reference_code": f"Korp {corpus}",
+            "reference_code": f"Korp {corpus}:{position}",
             "corpus_url": link,
         }
         if link:
@@ -5707,121 +5782,902 @@ class SprakbankenMixin:
         return {k: v for k, v in out.items() if v is not None}
 
     async def lexicon_lookup(
-        self, term: str, mode: str = "lexicon", limit: int = 8,
+        self,
+        term: str,
+        mode: str = "lexicon",
+        limit: int = 8,
+        preset: Optional[str] = None,
+        from_year: Optional[int] = None,
+        to_year: Optional[int] = None,
+        exclude_cited: bool = False,
+        topic: Optional[str] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Look up an archaic Swedish term in historical dictionaries or corpora.
-
-        `mode='lexicon'` (default) searches Karp historical lexicons (Dalin
-        1850-1853, Swedberg, Schlyter, Hellqvist, Söderwall) and returns dated
-        definitions.  `mode='corpus'` runs a Korp CQP word search over open
-        historical corpora (discovered once via /v8/info and cached in
-        meta/korp_corpora.json) and returns KWIC snippets.  Always includes
-        `saob_url` (Svenska Akademiens ordbok) and `runeberg_search_url`
-        link-outs so the user can jump to more detail.
+        """Look up a term in historical dictionaries (mode='lexicon') or corpora.
+        Corpus mode uses Korp with preset='kubhist2', 'kubhist2_stockholm' or 'fsv'
+        and optional from_year/to_year. detail='summary' returns compact triage hits.
         """
         term = (term or "").strip()
         if not term:
-            return {"ok": False, "source": "sprakbanken",
-                    "error": "term is required"}
+            return {"ok": False, "source": "sprakbanken", "error": "term is required"}
         try:
             limit = max(1, min(50, int(limit)))
         except Exception:
-            return {"ok": False, "source": "sprakbanken",
-                    "error": "limit must be an integer"}
+            return {"ok": False, "source": "sprakbanken", "error": "limit must be an integer"}
+        detail_mode = self._resolve_detail(detail)
         quoted = urllib.parse.quote(term)
         saob_url = "https://svenska.se/saob/?sok=" + quoted
         runeberg_url = "https://runeberg.org/search/?q=" + quoted
         m = (mode or "lexicon").strip().lower()
         if m in ("karp", "ordbok", "dictionary", "lexicons"):
             m = "lexicon"
-        if m in ("korp", "corpora", "corpus_search"):
+        if m in ("korp", "corpora", "corpus_search") or preset:
             m = "corpus"
         if m not in ("lexicon", "corpus"):
-            return {"ok": False, "source": "sprakbanken",
-                    "saob_url": saob_url, "runeberg_search_url": runeberg_url,
-                    "error": "mode must be 'lexicon' or 'corpus'"}
+            return {
+                "ok": False, "source": "sprakbanken",
+                "saob_url": saob_url, "runeberg_search_url": runeberg_url,
+                "error": "mode must be 'lexicon' or 'corpus'",
+            }
 
         if m == "lexicon":
             safe_term = re.sub(r'[|()"]+', " ", term).strip()
             query = f"or(startswith|baseform|{safe_term}||equals|baseform|{safe_term})"
             url = f"{SPRAAKBANKEN_KARP_URL}/query/{SPRAAKBANKEN_KARP_RESOURCES}"
             r = await self._ahttp_json(url, {
-                "q": query,
-                "from": 0,
-                "size": limit,
-                "lexicon_stats": True,
+                "q": query, "from": 0, "size": limit, "lexicon_stats": True,
             })
             if not r.get("ok"):
-                return {"ok": False, "source": "sprakbanken", "term": term,
-                        "mode": "lexicon", "saob_url": saob_url,
-                        "runeberg_search_url": runeberg_url,
-                        **{k: v for k, v in r.items() if k != "ok"}}
+                return {
+                    "ok": False, "source": "sprakbanken", "term": term,
+                    "mode": "lexicon", "saob_url": saob_url,
+                    "runeberg_search_url": runeberg_url,
+                    **{k: v for k, v in r.items() if k != "ok"},
+                }
             payload = r.get("data") if isinstance(r.get("data"), dict) else {}
             hits = payload.get("hits") if isinstance(payload.get("hits"), list) else []
             results = [self._sprakbanken_entry(h) for h in hits[:limit] if isinstance(h, dict)]
             total = payload.get("total")
-            return {
-                "ok": True,
-                "source": "sprakbanken",
-                "term": term,
-                "mode": "lexicon",
-                "saob_url": saob_url,
-                "runeberg_search_url": runeberg_url,
+            out = {
+                "ok": True, "source": "sprakbanken", "term": term, "mode": "lexicon",
+                "saob_url": saob_url, "runeberg_search_url": runeberg_url,
                 "resources": SPRAAKBANKEN_KARP_RESOURCES.split(","),
                 "distribution": payload.get("distribution"),
                 "total_hits": total if isinstance(total, int) else len(results),
-                "returned": len(results),
-                "results": results,
+                "returned": len(results), "results": results,
                 "note": "Karp lexicon definitions are historical dictionary entries; cite lexicon name, baseform and SAOB/entry link.",
             }
+            if detail_mode == "summary":
+                return self._compact_response(
+                    out,
+                    drill_down_hint=(
+                        "Re-run with detail='full' to read full dictionary entries "
+                        "and XML."
+                    ),
+                )
+            return out
 
-        corpora = await self._korp_corpora()
+        preset_key = (preset or "").strip().lower() or None
+        if preset_key and preset_key not in SPRAAKBANKEN_KORP_PRESETS:
+            return {
+                "ok": False, "source": "sprakbanken", "term": term, "mode": "corpus",
+                "error": f"preset must be one of {sorted(SPRAAKBANKEN_KORP_PRESETS)}",
+            }
+        corpora = await self._korp_corpora(
+            preset=preset_key, from_year=from_year, to_year=to_year,
+        )
         if not corpora:
-            return {"ok": False, "source": "sprakbanken", "term": term,
-                    "mode": "corpus", "saob_url": saob_url,
-                    "runeberg_search_url": runeberg_url,
-                    "error": "could not fetch Korp corpus list from /v8/info"}
-        cqp_term = term.replace("\\", "\\\\").replace('"', '\\"')
-        cqp = f'[word="{cqp_term}" %c]'
-        params = {
+            return {
+                "ok": False, "source": "sprakbanken", "term": term,
+                "mode": "corpus", "preset": preset_key,
+                "saob_url": saob_url, "runeberg_search_url": runeberg_url,
+                "error": "could not fetch matching Korp corpora from /v8/info",
+            }
+        cited = self._cited_index(topic=topic) if exclude_cited else None
+        cited_n = len((cited.get("generic_keys") or {}).get("sprakbanken") or ()) if cited else 0
+        fetch_n = min(100, limit + min(cited_n, 50)) if cited is not None else limit
+        cqp = self._korp_cqp_for_term(term)
+        end_n = min(fetch_n, 5) if detail_mode == "summary" else fetch_n
+        params: Dict[str, Any] = {
             "corpus": ",".join(corpora),
             "cqp": cqp,
             "start": 0,
-            "end": max(0, limit - 1),
+            "end": max(0, end_n - 1),
+            "show_struct": "text_date,text_title,newspaper_title,text_year",
         }
         r = await self._ahttp_json(SPRAAKBANKEN_KORP_URL + "/query", params)
         if not r.get("ok"):
-            return {"ok": False, "source": "sprakbanken", "term": term,
-                    "mode": "corpus", "saob_url": saob_url,
-                    "runeberg_search_url": runeberg_url,
-                    "corpora": corpora,
-                    **{k: v for k, v in r.items() if k != "ok"}}
+            return {
+                "ok": False, "source": "sprakbanken", "term": term,
+                "mode": "corpus", "preset": preset_key,
+                "saob_url": saob_url, "runeberg_search_url": runeberg_url,
+                "corpora": corpora, **{k: v for k, v in r.items() if k != "ok"},
+            }
         payload = r.get("data") if isinstance(r.get("data"), dict) else {}
         if isinstance(payload.get("ERROR"), dict):
             err = payload["ERROR"]
-            return {"ok": False, "source": "sprakbanken", "term": term,
-                    "mode": "corpus", "saob_url": saob_url,
-                    "runeberg_search_url": runeberg_url, "corpora": corpora,
-                    "cqp": cqp,
-                    "error": f"{err.get('type') or 'CQPError'}: {err.get('value') or err}"}
+            return {
+                "ok": False, "source": "sprakbanken", "term": term,
+                "mode": "corpus", "preset": preset_key,
+                "saob_url": saob_url, "runeberg_search_url": runeberg_url,
+                "corpora": corpora, "cqp": cqp,
+                "error": f"{err.get('type') or 'CQPError'}: {err.get('value') or err}",
+            }
         kwic = payload.get("kwic") if isinstance(payload.get("kwic"), list) else []
-        results = [self._sprakbanken_kwic(k, term, cqp) for k in kwic[:limit] if isinstance(k, dict)]
+        results: List[Dict[str, Any]] = []
+        excluded = 0
+        for k in kwic:
+            if not isinstance(k, dict):
+                continue
+            item = self._sprakbanken_kwic(k, term, cqp)
+            if cited is not None and self._generic_is_cited(
+                cited, "sprakbanken", item.get("work_id"), page_url=item.get("page_url"),
+            ):
+                excluded += 1
+                continue
+            if len(results) < limit:
+                results.append(item)
         total = payload.get("hits")
-        return {
-            "ok": True,
-            "source": "sprakbanken",
-            "term": term,
-            "mode": "corpus",
-            "saob_url": saob_url,
-            "runeberg_search_url": runeberg_url,
-            "corpora": corpora,
-            "cqp": cqp,
+        out: Dict[str, Any] = {
+            "ok": True, "source": "sprakbanken", "term": term, "mode": "corpus",
+            "saob_url": saob_url, "runeberg_search_url": runeberg_url,
+            "corpora": corpora, "cqp": cqp,
             "corpus_hits": payload.get("corpus_hits"),
             "total_hits": total if isinstance(total, int) else len(results),
-            "returned": len(results),
-            "results": results,
+            "returned": len(results), "results": results,
             "note": "Korp KWIC snippets come from OCR/transcribed historical corpora; verify against the cited source before quoting.",
         }
+        if preset_key:
+            out["preset"] = preset_key
+        if cited is not None:
+            out["exclude_cited"] = True
+            out["excluded_cited"] = excluded
+        if detail_mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Re-run with detail='full' for more KWIC hits, or narrow "
+                    "preset/from_year/to_year."
+                ),
+            )
+        return out
+
+# ------------------------------------------------------------------
+# registers.py
+# ------------------------------------------------------------------
+REGISTERS_DB_FILENAME = "historical_registers.sqlite"
+
+
+class RegistersMixin:
+    """Offline SQLite FTS5 lookup for SDHK, SBL, SKBL, Rosenberg and SWERIK."""
+
+    def _registers_db_path(self) -> str:
+        return os.path.join(self._subroot("registers"), REGISTERS_DB_FILENAME)
+
+    @staticmethod
+    def _registers_fts_query(q: str) -> str:
+        s = (q or "").strip()
+        if any(op in s for op in ('"', " AND ", " OR ", " NEAR", "*")):
+            return s
+        tokens = [t.replace('"', "") for t in s.split() if t]
+        return " AND ".join(f'"{t}"' for t in tokens)
+
+    def _registers_query_sync(
+        self,
+        q: str,
+        datasets: Optional[List[str]],
+        from_year: Optional[int],
+        to_year: Optional[int],
+        place: Optional[str],
+        limit: int,
+        offset: int,
+        cited: Optional[Dict[str, Any]],
+        summary: bool = False,
+    ) -> Dict[str, Any]:
+        db_path = self._registers_db_path()
+        if not os.path.exists(db_path):
+            return {
+                "ok": False,
+                "source": "registers",
+                "error": f"local register index not found at {db_path}",
+                "hint": "Run scripts/ingest_registers.py to index SDHK, SBL, SKBL, Rosenberg or SWERIK.",
+            }
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            available = [
+                r[0] for r in conn.execute("SELECT DISTINCT dataset FROM records ORDER BY dataset")
+            ]
+            where = ["records_fts MATCH ?"]
+            params: List[Any] = [self._registers_fts_query(q)]
+            if datasets:
+                ds_clean = [str(d).strip().lower() for d in datasets if str(d).strip()]
+                if ds_clean:
+                    where.append(f"r.dataset IN ({','.join('?' for _ in ds_clean)})")
+                    params.extend(ds_clean)
+            if from_year is not None:
+                where.append("(r.year_to IS NULL OR r.year_to >= ?)")
+                params.append(int(from_year))
+            if to_year is not None:
+                where.append("(r.year_from IS NULL OR r.year_from <= ?)")
+                params.append(int(to_year))
+            if place:
+                where.append("r.place LIKE ?")
+                params.append(f"%{place.strip()}%")
+
+            where_sql = " AND ".join(where)
+            total_hits = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM records_fts JOIN records r ON r.id = records_fts.rowid WHERE {where_sql}",
+                    params,
+                ).fetchone()[0]
+            )
+            counts_by_dataset: Optional[Dict[str, int]] = None
+            if summary:
+                counts_by_dataset = {
+                    str(row[0]): int(row[1])
+                    for row in conn.execute(
+                        f"SELECT r.dataset, COUNT(*) FROM records_fts "
+                        f"JOIN records r ON r.id = records_fts.rowid "
+                        f"WHERE {where_sql} GROUP BY r.dataset ORDER BY r.dataset",
+                        params,
+                    ).fetchall()
+                }
+            extra = 30 if cited is not None else 0
+            sql = f"""
+                SELECT
+                    r.dataset, r.record_id, r.title, r.year_from, r.year_to,
+                    r.place, r.page_url, r.reference_code, r.meta_json,
+                    snippet(records_fts, 2, '**', '**', ' ... ', 28) AS snippet,
+                    bm25(records_fts, 4.0, 2.0, 1.0) AS rank
+                FROM records_fts
+                JOIN records r ON r.id = records_fts.rowid
+                WHERE {where_sql}
+                ORDER BY rank
+                LIMIT ? OFFSET ?
+            """
+            rows = conn.execute(sql, (*params, limit + extra, offset)).fetchall()
+            results: List[Dict[str, Any]] = []
+            excluded = 0
+            for r in rows:
+                ds = str(r["dataset"])
+                wid = f"{ds}:{r['record_id']}"
+                page_url = str(r["page_url"])
+                if cited is not None and (
+                    self._generic_is_cited(cited, f"register:{ds}", wid, page_url=page_url)
+                    or self._generic_is_cited(cited, "registers", wid, page_url=page_url)
+                ):
+                    excluded += 1
+                    continue
+                if len(results) >= limit:
+                    continue
+                item: Dict[str, Any] = {
+                    "source": f"register:{ds}",
+                    "dataset": ds,
+                    "work_id": wid,
+                    "record_id": r["record_id"],
+                    "title": r["title"],
+                    "year_from": r["year_from"],
+                    "year_to": r["year_to"],
+                    "place": r["place"] or None,
+                    "snippet": r["snippet"],
+                    "reference_code": r["reference_code"],
+                    "meta": json.loads(r["meta_json"] or "{}"),
+                }
+                item.update(self._make_link(page_url, r["title"]))
+                results.append({k: v for k, v in item.items() if v is not None})
+
+            has_more = (offset + len(rows)) < total_hits
+            out: Dict[str, Any] = {
+                "ok": True,
+                "source": "registers",
+                "query": q,
+                "available_datasets": available,
+                "total_hits": total_hits,
+                "returned": len(results),
+                "offset": offset,
+                "limit": limit,
+                "has_more": has_more,
+                "next_offset": (offset + len(rows)) if has_more else None,
+                "results": results,
+            }
+            if counts_by_dataset is not None:
+                out["counts_by_dataset"] = counts_by_dataset
+            if cited is not None:
+                out["exclude_cited"] = True
+                out["excluded_cited"] = excluded
+            return out
+        except sqlite3.OperationalError as exc:
+            return {"ok": False, "source": "registers", "error": f"FTS query error: {exc}"}
+        finally:
+            conn.close()
+
+    def _registers_record_sync(self, record_id: str) -> Dict[str, Any]:
+        raw = str(record_id or "").strip()
+        if not raw:
+            return {"ok": False, "source": "registers", "error": "record_id is required"}
+        db_path = self._registers_db_path()
+        if not os.path.exists(db_path):
+            return {
+                "ok": False,
+                "source": "registers",
+                "error": f"local register index not found at {db_path}",
+                "hint": "Run scripts/ingest_registers.py to index SDHK, SBL, SKBL, Rosenberg or SWERIK.",
+            }
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            ds, _, rid = raw.partition(":") if ":" in raw else ("", "", raw)
+            ds = ds.strip().lower()
+            rid = rid.strip()
+            select_sql = (
+                "SELECT dataset, record_id, title, year_from, year_to, place, "
+                "body, page_url, reference_code, meta_json FROM records "
+            )
+            if ds and rid:
+                row = conn.execute(
+                    select_sql + "WHERE dataset = ? AND record_id = ? LIMIT 1",
+                    (ds, rid),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    select_sql + "WHERE record_id = ? LIMIT 1",
+                    (rid or raw,),
+                ).fetchone()
+            if row is None:
+                return {
+                    "ok": False, "source": "registers",
+                    "record_id": raw, "error": "record not found",
+                }
+            ds = str(row["dataset"])
+            wid = f"{ds}:{row['record_id']}"
+            out: Dict[str, Any] = {
+                "ok": True,
+                "source": "registers",
+                "dataset": ds,
+                "work_id": wid,
+                "record_id": row["record_id"],
+                "title": row["title"],
+                "year_from": row["year_from"],
+                "year_to": row["year_to"],
+                "place": row["place"] or None,
+                "body": row["body"],
+                "reference_code": row["reference_code"],
+                "meta": json.loads(row["meta_json"] or "{}"),
+            }
+            out.update(self._make_link(
+                str(row["page_url"]), row["title"], None,
+            ))
+            return {k: v for k, v in out.items() if v is not None}
+        except sqlite3.OperationalError as exc:
+            return {"ok": False, "source": "registers", "record_id": raw,
+                    "error": f"register lookup error: {exc}"}
+        finally:
+            conn.close()
+
+    async def registers_search(
+        self,
+        q: str = "",
+        datasets: Optional[List[str]] = None,
+        from_year: Optional[int] = None,
+        to_year: Optional[int] = 1899,
+        place: Optional[str] = None,
+        limit: int = 10,
+        offset: int = 0,
+        exclude_cited: bool = False,
+        topic: Optional[str] = None,
+        detail: Optional[str] = None,
+        record_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Search locally indexed pre-1900 registers via SQLite FTS5.
+        datasets: 'sdhk', 'sbl', 'skbl', 'rosenberg', 'swerik'; filters years/place.
+        detail='summary' includes counts_by_dataset; pass record_id='sbl:10735' to read one record.
+        """
+        if record_id and not (q or "").strip():
+            return await asyncio.to_thread(self._registers_record_sync, record_id)
+        q = (q or "").strip()
+        if not q:
+            return {"ok": False, "source": "registers", "error": "empty query"}
+        try:
+            limit = max(1, min(50, int(limit)))
+            offset = max(0, int(offset))
+        except Exception:
+            return {"ok": False, "source": "registers", "error": "limit and offset must be integers"}
+        mode = self._resolve_detail(detail)
+        cited = self._cited_index(topic=topic) if exclude_cited else None
+        out = await asyncio.to_thread(
+            self._registers_query_sync,
+            q, datasets, from_year, to_year, place, limit, offset, cited,
+            mode == "summary",
+        )
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use registers_search(record_id='<dataset:id>') to read the "
+                    "full record body."
+                ),
+            )
+        return out
+
+# ------------------------------------------------------------------
+# manuscripts.py
+# ------------------------------------------------------------------
+MANUSCRIPTA_ZIP_URL = "https://codeload.github.com/manuscripta/data/zip/HEAD"
+MANUSCRIPTA_SITE_URL = "https://www.manuscripta.se"
+ALVIN_OAI_URL = "https://www.alvin-portal.org/oai/oai"
+ALVIN_VIEW_URL = "https://www.alvin-portal.org/alvin/view.jsf?pid=alvin-record:"
+MANUSCRIPTA_TEI_NS = {"tei": "http://www.tei-c.org/ns/1.0"}
+ALVIN_OAI_NS = {
+    "oai": "http://www.openarchives.org/OAI/2.0/",
+    "dc": "http://purl.org/dc/elements/1.1/",
+    "oai_dc": "http://www.openarchives.org/OAI/2.0/oai_dc/",
+}
+
+
+class ManuscriptsMixin:
+    """Search Manuscripta.se medieval/early-modern TEI catalog and resolve Alvin records."""
+
+    def _manuscripta_parse_tei(self, xml_bytes: bytes, stem: str) -> Optional[Dict[str, Any]]:
+        try:
+            root = ET.fromstring(xml_bytes)
+        except ET.ParseError:
+            return None
+        ms_id = stem.removeprefix("ms-").removesuffix(".xml")
+
+        def _join_xpath(xpath: str) -> str:
+            parts = [
+                self._clean_text(" ".join(el.itertext()))
+                for el in root.findall(xpath, MANUSCRIPTA_TEI_NS)
+            ]
+            return " ".join(p for p in parts if p).strip()
+
+        title = _join_xpath(".//tei:titleStmt/tei:title")
+        repo = _join_xpath(".//tei:msIdentifier/tei:repository")
+        shelfmark = _join_xpath(".//tei:msIdentifier/tei:idno")
+        orig_date = _join_xpath(".//tei:origin//tei:origDate")
+        summary = _join_xpath(".//tei:msContents/tei:summary")
+        blob = self._clean_text(" ".join(root.itertext()))[:8000]
+        return {
+            "id": ms_id,
+            "title": title or f"{repo} {shelfmark}".strip() or f"ms-{ms_id}",
+            "repository": repo,
+            "shelfmark": shelfmark,
+            "date": orig_date,
+            "summary": summary[:600],
+            "search_blob": self._fold(blob, "diacritics"),
+            "page_url": f"{MANUSCRIPTA_SITE_URL}/ms/{ms_id}",
+            "xml_url": f"{MANUSCRIPTA_SITE_URL}/ms/{ms_id}.xml",
+            "iiif_manifest": f"{MANUSCRIPTA_SITE_URL}/iiif/{ms_id}/manifest.json",
+        }
+
+    async def _manuscripta_index(self, refresh: bool = False) -> Dict[str, Any]:
+        path = os.path.join(self._subroot("manuscripta"), "index.json")
+        if not refresh and os.path.exists(path) and (time.time() - os.path.getmtime(path)) < 30 * 86400:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    cached = json.load(fh)
+                if isinstance(cached, list) and cached:
+                    return {"ok": True, "records": cached, "cached": True}
+            except Exception:
+                pass
+        r = await self._afetch("GET", MANUSCRIPTA_ZIP_URL, headers={"Accept": "application/zip,*/*"})
+        if r.get("status") != 200 or not r.get("data"):
+            return {
+                "ok": False, "source": "manuscripta", "status": r.get("status"),
+                "error": r.get("error") or "failed to download manuscripta TEI archive",
+            }
+        records: List[Dict[str, Any]] = []
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        try:
+            tmp.write(r["data"])
+            tmp.close()
+            r["data"] = b""
+            with zipfile.ZipFile(tmp.name) as zf:
+                for name in zf.namelist():
+                    if "/msDescs/" in name and name.endswith(".xml"):
+                        stem = os.path.splitext(os.path.basename(name))[0]
+                        rec = self._manuscripta_parse_tei(zf.read(name), stem)
+                        if rec:
+                            records.append(rec)
+        except Exception as exc:
+            return {"ok": False, "source": "manuscripta", "error": f"invalid zip: {exc}"}
+        finally:
+            try:
+                tmp.close()
+                os.unlink(tmp.name)
+            except Exception:
+                pass
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(records, fh, ensure_ascii=False)
+        except Exception:
+            pass
+        return {"ok": True, "records": records, "cached": False}
+
+    async def manuscripta_search(
+        self,
+        q: str,
+        repository: Optional[str] = None,
+        limit: int = 10,
+        offset: int = 0,
+        exclude_cited: bool = False,
+        topic: Optional[str] = None,
+        refresh: bool = False,
+        detail: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Search medieval/early-modern Swedish manuscripts on manuscripta.se.
+        Returns shelfmarks, dates, summaries, TEI XML links and IIIF manifests;
+        detail='summary' returns compact triage rows.
+        """
+        q = (q or "").strip()
+        if not q:
+            return {"ok": False, "source": "manuscripta", "error": "empty query"}
+        try:
+            limit = max(1, min(50, int(limit)))
+            offset = max(0, int(offset))
+        except Exception:
+            return {"ok": False, "source": "manuscripta", "error": "limit and offset must be integers"}
+        mode = self._resolve_detail(detail)
+        idx = await self._manuscripta_index(refresh=refresh)
+        if not idx.get("ok"):
+            return idx
+        records = idx["records"]
+        terms = [self._fold(t, "diacritics") for t in q.split() if t]
+        repo_q = self._fold(repository, "diacritics") if repository else None
+        cited = self._cited_index(topic=topic) if exclude_cited else None
+
+        matched: List[Dict[str, Any]] = []
+        excluded = 0
+        for rec in records:
+            if repo_q and repo_q not in self._fold(rec.get("repository") or "", "diacritics"):
+                continue
+            blob = rec.get("search_blob") or ""
+            if not all(t in blob for t in terms):
+                continue
+            wid = f"ms-{rec['id']}"
+            page_url = rec["page_url"]
+            if cited is not None and self._generic_is_cited(
+                cited, "manuscripta", wid, page_url=page_url,
+            ):
+                excluded += 1
+                continue
+            item: Dict[str, Any] = {
+                "source": "manuscripta",
+                "work_id": wid,
+                "ms_id": rec["id"],
+                "title": rec["title"],
+                "repository": rec.get("repository") or None,
+                "shelfmark": rec.get("shelfmark") or None,
+                "date": rec.get("date") or None,
+                "summary": rec.get("summary") or None,
+                "snippet": rec.get("summary") or None,
+                "iiif_manifest": rec["iiif_manifest"],
+                "xml_url": rec["xml_url"],
+                "reference_code": (
+                    f"{rec.get('repository', '')} {rec.get('shelfmark', '')}".strip()
+                    or f"manuscripta.se/ms/{rec['id']}"
+                ),
+            }
+            item.update(self._make_link(page_url, item["shelfmark"] or item["title"]))
+            matched.append({k: v for k, v in item.items() if v is not None})
+
+        page_slice = matched[offset : offset + limit]
+        has_more = (offset + len(page_slice)) < len(matched)
+        out: Dict[str, Any] = {
+            "ok": True,
+            "source": "manuscripta",
+            "query": q,
+            "indexed_total": len(records),
+            "total_hits": len(matched),
+            "returned": len(page_slice),
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": (offset + len(page_slice)) if has_more else None,
+            "results": page_slice,
+        }
+        if cited is not None:
+            out["exclude_cited"] = True
+            out["excluded_cited"] = excluded
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use page_url or iiif_manifest on a relevant manuscript, or "
+                    "alvin_get_record('<alvin_id>') for linked Alvin records."
+                ),
+            )
+        return out
+
+    async def alvin_get_record(self, alvin_id: str) -> Dict[str, Any]:
+        """Resolve one Alvin manuscript/letter/portrait record via OAI-PMH.
+        Accepts numeric id, 'alvin-record:12345', or an Alvin URN:NBN.
+        """
+        raw_id = (alvin_id or "").strip()
+        if not raw_id:
+            return {"ok": False, "source": "alvin", "error": "alvin_id is required"}
+        numeric = raw_id.rsplit(":", 1)[-1].rsplit("-", 1)[-1]
+        identifier = f"oai:ALVIN.org:{numeric}"
+        url = self._params_url(ALVIN_OAI_URL, {
+            "verb": "GetRecord",
+            "metadataPrefix": "oai_dc",
+            "identifier": identifier,
+        })
+        r = await self._afetch("GET", url, headers={"Accept": "application/xml,text/xml,*/*"})
+        if r.get("status") != 200 or not r.get("data"):
+            return {
+                "ok": False, "source": "alvin", "work_id": f"alvin-record:{numeric}",
+                "status": r.get("status"),
+                "error": r.get("error") or f"Alvin OAI-PMH HTTP {r.get('status')}",
+            }
+        try:
+            root = ET.fromstring(r["data"])
+        except ET.ParseError as exc:
+            return {"ok": False, "source": "alvin", "error": f"invalid OAI-PMH XML: {exc}"}
+        dc = root.find(".//oai_dc:dc", ALVIN_OAI_NS)
+        if dc is None:
+            err_el = root.find(".//oai:error", ALVIN_OAI_NS)
+            msg = (err_el.text or "").strip() if err_el is not None else "record not found"
+            return {"ok": False, "source": "alvin", "work_id": f"alvin-record:{numeric}", "error": msg}
+
+        def _vals(tag: str) -> List[str]:
+            return [
+                self._clean_text(el.text)
+                for el in dc.findall(f"dc:{tag}", ALVIN_OAI_NS)
+                if el.text and el.text.strip()
+            ]
+
+        identifiers = _vals("identifier")
+        urn = next(
+            (i for i in identifiers if i.startswith("urn:nbn:")),
+            f"urn:nbn:se:alvin:portal:record-{numeric}",
+        )
+        titles = _vals("title")
+        title = titles[0] if titles else f"Alvin record {numeric}"
+        page_url = ALVIN_VIEW_URL + urllib.parse.quote(numeric, safe="")
+        out: Dict[str, Any] = {
+            "ok": True,
+            "source": "alvin",
+            "work_id": f"alvin-record:{numeric}",
+            "title": title,
+            "creators": _vals("creator") or None,
+            "dates": _vals("date") or None,
+            "descriptions": _vals("description") or None,
+            "subjects": _vals("subject") or None,
+            "publishers": _vals("publisher") or None,
+            "identifiers": identifiers or None,
+            "reference_code": urn,
+        }
+        out.update(self._make_link(page_url, title))
+        return {k: v for k, v in out.items() if v is not None}
+
+# ------------------------------------------------------------------
+# runeberg.py
+# ------------------------------------------------------------------
+RUNEBERG_BASE_URL = "https://runeberg.org"
+RUNEBERG_SHELF: Dict[str, Dict[str, Any]] = {
+    "sbh": {
+        "title": "Svenskt biografiskt handlexikon (1906, covering pre-1900 Swedes)",
+        "volumes": ["sbh"],
+    },
+    "hgsl": {
+        "title": "Historiskt-geografiskt och statistiskt lexikon öfver Sverige (1859-1870)",
+        "volumes": [f"hgsl/{i}" for i in range(1, 8)],
+    },
+    "rosenberg": {
+        "title": "Rosenbergs geografiskt-statistiskt handlexikon (1882-1883)",
+        "volumes": ["rosenberg/1", "rosenberg/2"],
+    },
+    "nf1": {
+        "title": "Nordisk familjebok, 1st ed. (1876-1899)",
+        "volumes": [f"nf{a}{b}" for a in ("a",) for b in "abcdefghijklmnopqrst"],
+    },
+    "statskal_1881": {
+        "title": "Sveriges statskalender 1881",
+        "volumes": ["statskal/1881"],
+    },
+}
+
+
+class RunebergMixin:
+    """Headword search and page reading for pre-1900 Projekt Runeberg works."""
+
+    @staticmethod
+    def _runeberg_decode(raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("iso-8859-1", errors="replace")
+
+    @staticmethod
+    def _runeberg_parse_articles(raw_text: str) -> List[Dict[str, str]]:
+        entries: List[Dict[str, str]] = []
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("|")
+            if len(parts) < 2:
+                continue
+            slug = parts[0].strip()
+            heading = parts[1].strip()
+            pages = parts[2].strip() if len(parts) > 2 else ""
+            if not pages and re.fullmatch(r"[A-Za-z]?\d{4}(?:\.html)?", slug):
+                pages = slug.removesuffix(".html")
+            entries.append({"slug": slug, "heading": heading, "pages": pages})
+        return entries
+
+    async def _runeberg_volume_articles(
+        self, volume: str, refresh: bool = False,
+    ) -> List[Dict[str, str]]:
+        cache_dir = self._subroot("runeberg")
+        cache_path = os.path.join(cache_dir, f"{self._safe_id(volume)}_articles.json")
+        if not refresh and os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path)) < 30 * 86400:
+            try:
+                with open(cache_path, "r", encoding="utf-8") as fh:
+                    cached = json.load(fh)
+                if isinstance(cached, list):
+                    return cached
+            except Exception:
+                pass
+        vol = volume.strip("/")
+        url = (
+            f"{RUNEBERG_BASE_URL}/download.pl?"
+            + urllib.parse.urlencode({"mode": "txtzip", "work": vol})
+        )
+        r = await self._afetch("GET", url, headers={"Accept": "application/zip,*/*"})
+        raw = b""
+        if r.get("status") == 200 and r.get("data"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(r["data"])) as zf:
+                    lst_names = [
+                        n for n in zf.namelist()
+                        if os.path.basename(n).lower() == "articles.lst"
+                    ]
+                    if lst_names:
+                        raw = zf.read(lst_names[0])
+            except Exception:
+                raw = b""
+        if not raw:
+            fallback = f"{RUNEBERG_BASE_URL}/{vol}/Articles.lst"
+            r = await self._afetch("GET", fallback, headers={"Accept": "text/plain,*/*"})
+            if r.get("status") != 200 or not r.get("data"):
+                return []
+            raw = r["data"]
+        entries = self._runeberg_parse_articles(self._runeberg_decode(raw))
+        try:
+            with open(cache_path, "w", encoding="utf-8") as fh:
+                json.dump(entries, fh, ensure_ascii=False)
+        except Exception:
+            pass
+        return entries
+
+    async def _runeberg_read_page(self, volume: str, page: str) -> Dict[str, Any]:
+        vol = volume.strip("/")
+        tok = re.sub(r"[^0-9A-Za-z_-]", "", str(page or "").strip().removesuffix(".html"))
+        if not vol or not tok:
+            return {"ok": False, "source": "runeberg", "error": "volume and page are required"}
+        txt_url = f"{RUNEBERG_BASE_URL}/{vol}/{tok}.txt"
+        html_url = f"{RUNEBERG_BASE_URL}/{vol}/{tok}.html"
+        r = await self._afetch("GET", txt_url, headers={"Accept": "text/plain,*/*"})
+        if r.get("status") == 200 and r.get("data"):
+            text = self._runeberg_decode(r["data"]).strip()
+        else:
+            r = await self._afetch("GET", html_url, headers={"Accept": "text/html,*/*"})
+            if r.get("status") != 200 or not r.get("data"):
+                return {
+                    "ok": False, "source": "runeberg", "work_id": vol, "page": tok,
+                    "status": r.get("status"),
+                    "error": r.get("error") or f"Runeberg HTTP {r.get('status')}",
+                    **self._make_link(html_url, f"Runeberg {vol}", tok),
+                }
+            text = self._strip_html(self._runeberg_decode(r["data"])).strip()
+        out: Dict[str, Any] = {
+            "ok": True,
+            "source": "runeberg",
+            "work_id": vol,
+            "page": tok,
+            "text": text[:20000],
+            "text_chars": len(text),
+            "truncated": len(text) > 20000,
+            "reference_code": f"runeberg:{vol}/{tok}",
+            "note": "OCR text from Projekt Runeberg; verify against the page facsimile at page_url (or fetch_scan_image).",
+        }
+        out.update(self._make_link(html_url, f"Runeberg {vol}", tok))
+        return out
+
+    async def runeberg_search(
+        self,
+        q: str = "",
+        works: Optional[List[str]] = None,
+        volume: Optional[str] = None,
+        page: Optional[str] = None,
+        limit: int = 10,
+        exclude_cited: bool = False,
+        topic: Optional[str] = None,
+        detail: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Search headwords in curated pre-1900 Runeberg works, or read one page.
+        works defaults to ['sbh','hgsl','rosenberg'] (also 'nf1','statskal_1881').
+        Pass volume and page (without q) to read OCR text. detail='summary'|'full'.
+        """
+        if volume and page and not (q or "").strip():
+            return await self._runeberg_read_page(volume, page)
+        q = (q or "").strip()
+        if not q:
+            return {"ok": False, "source": "runeberg", "error": "q, or volume and page, is required"}
+        try:
+            limit = max(1, min(50, int(limit)))
+        except Exception:
+            return {"ok": False, "source": "runeberg", "error": "limit must be an integer"}
+        mode = self._resolve_detail(detail)
+
+        selected = [str(w).strip().lower() for w in (works or ["sbh", "hgsl", "rosenberg"])]
+        q_folded = self._fold(q, "diacritics")
+        cited = self._cited_index(topic=topic) if exclude_cited else None
+
+        results: List[Dict[str, Any]] = []
+        excluded = 0
+        for work_key in selected:
+            spec = RUNEBERG_SHELF.get(work_key)
+            if not spec:
+                continue
+            for vol in spec["volumes"]:
+                entries = await self._runeberg_volume_articles(vol)
+                for entry in entries:
+                    if q_folded not in self._fold(entry["heading"], "diacritics"):
+                        continue
+                    slug = entry["slug"]
+                    first_page = entry["pages"].split()[0] if entry["pages"] else ""
+                    page_url = (
+                        f"{RUNEBERG_BASE_URL}/{vol}/{first_page}.html"
+                        if first_page
+                        else f"{RUNEBERG_BASE_URL}/{vol}/{slug}"
+                    )
+                    if cited is not None and self._generic_is_cited(
+                        cited, "runeberg", vol, page=first_page or slug, page_url=page_url,
+                    ):
+                        excluded += 1
+                        continue
+                    item: Dict[str, Any] = {
+                        "source": "runeberg",
+                        "work_key": work_key,
+                        "work_id": vol,
+                        "title": entry["heading"],
+                        "page": first_page or None,
+                        "pages": entry["pages"] or None,
+                        "reference_code": f"runeberg:{vol}/{first_page or slug}",
+                    }
+                    item.update(self._make_link(page_url, f"{entry['heading']} ({vol})", first_page or None))
+                    results.append({k: v for k, v in item.items() if v is not None})
+                    if len(results) >= limit:
+                        break
+                if len(results) >= limit:
+                    break
+
+        out: Dict[str, Any] = {
+            "ok": True,
+            "source": "runeberg",
+            "query": q,
+            "works_searched": selected,
+            "available_works": sorted(RUNEBERG_SHELF.keys()),
+            "returned": len(results),
+            "results": results,
+            "note": "Use runeberg_search(volume=work_id, page=page) to read OCR text, or open page_url to verify the scan.",
+        }
+        if cited is not None:
+            out["exclude_cited"] = True
+            out["excluded_cited"] = excluded
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use runeberg_search(volume='<work_id>', page='<page>') to "
+                    "read the OCR text of a relevant entry."
+                ),
+            )
+        return out
 
 # ------------------------------------------------------------------
 # tools.py
@@ -5837,8 +6693,17 @@ class Tools(
     ISOFMixin,
     RiksdagenMixin,
     SprakbankenMixin,
+    RegistersMixin,
+    ManuscriptsMixin,
+    RunebergMixin,
 ):
     """One Open WebUI tool exposing LB, KB, Riksarkivet and open Swedish sources."""
+
+    def __getattr__(self, name: str) -> Any:
+        # Open WebUI reads `tool_module.Valves` to build/apply the valve UI.
+        if name == "Valves":
+            return Valves
+        raise AttributeError(name)
 
     def __init__(self) -> None:
         self.valves = Valves()
@@ -5850,16 +6715,14 @@ class Tools(
         self, q: str, sources: Optional[List[str]] = None,
         from_year: Optional[int] = None, to_year: Optional[int] = None,
         limit_per_source: int = 5, exclude_cited: bool = False,
+        detail: str = "summary",
     ) -> Dict[str, Any]:
         """Search multiple sources concurrently and return results grouped by source.
-
-        `sources` defaults to ['litteraturbanken', 'kb', 'riksarkivet']; also
-        accepts 'ksamsok', 'isof' and 'riksdagen' (short aliases 'lb' and 'ra'
-        work).  `from_year` / `to_year` are applied where the source supports
-        date filters.  Per-source failures are returned inline so one failing
-        API does not discard the others.  With exclude_cited=True each source
-        skips pages/items already in citations.jsonl.
+        sources defaults to lb, kb, riksarkivet; also ksamsok, isof, riksdagen, registers,
+        manuscripta, runeberg, kubhist2. detail='summary' (default) triages across sources;
+        pass detail='full' for snippets and OCR text.
         """
+        mode = self._resolve_detail(detail, default="summary")
         wanted = [s.lower() for s in (sources or ["litteraturbanken", "kb", "riksarkivet"])]
         try:
             per = max(1, min(50, int(limit_per_source)))
@@ -5868,31 +6731,51 @@ class Tools(
         tasks: Dict[str, Any] = {}
         if "litteraturbanken" in wanted or "lb" in wanted:
             tasks["litteraturbanken"] = self.search(
-                q, limit=per, exclude_cited=exclude_cited,
+                q, limit=per, exclude_cited=exclude_cited, detail=mode,
             )
         if "kb" in wanted:
             tasks["kb"] = self.kb_search(
-                q, from_date=str(from_year) if from_year is not None else None,
+                q, level="work" if mode == "summary" else "page",
+                from_date=str(from_year) if from_year is not None else None,
                 to_date=str(to_year) if to_year is not None else None,
-                limit=per, exclude_cited=exclude_cited,
+                limit=per, exclude_cited=exclude_cited, detail=mode,
             )
         if "riksarkivet" in wanted or "ra" in wanted:
             tasks["riksarkivet"] = self.ra_search(
                 transcribed_text=q, from_year=from_year, to_year=to_year,
-                limit=per, exclude_cited=exclude_cited,
+                limit=per, exclude_cited=exclude_cited, detail=mode,
             )
         if "ksamsok" in wanted:
             tasks["ksamsok"] = self.ksamsok_search(
-                q, limit=per, exclude_cited=exclude_cited,
+                q, limit=per, exclude_cited=exclude_cited, detail=mode,
             )
         if "isof" in wanted:
             tasks["isof"] = self.isof_search(
-                q, limit=per, exclude_cited=exclude_cited,
+                q, limit=per, exclude_cited=exclude_cited, detail=mode,
             )
         if "riksdagen" in wanted:
             tasks["riksdagen"] = self.riksdagen_search(
                 q, from_year=from_year, to_year=to_year,
-                limit=per, exclude_cited=exclude_cited,
+                limit=per, exclude_cited=exclude_cited, detail=mode,
+            )
+        if "registers" in wanted:
+            tasks["registers"] = self.registers_search(
+                q, from_year=from_year, to_year=to_year,
+                limit=per, exclude_cited=exclude_cited, detail=mode,
+            )
+        if "manuscripta" in wanted:
+            tasks["manuscripta"] = self.manuscripta_search(
+                q, limit=per, exclude_cited=exclude_cited, detail=mode,
+            )
+        if "runeberg" in wanted:
+            tasks["runeberg"] = self.runeberg_search(
+                q, limit=per, exclude_cited=exclude_cited, detail=mode,
+            )
+        if "kubhist2" in wanted:
+            tasks["kubhist2"] = self.lexicon_lookup(
+                q, mode="corpus", preset="kubhist2",
+                from_year=from_year, to_year=to_year,
+                limit=per, exclude_cited=exclude_cited, detail=mode,
             )
         names = list(tasks.keys())
         settled = await asyncio.gather(*tasks.values(), return_exceptions=True)
@@ -5904,4 +6787,4 @@ class Tools(
             else:
                 by_source[name] = res
         return {"ok": any(bool(v.get("ok")) for v in by_source.values() if isinstance(v, dict)),
-                "query": q, "sources": by_source}
+                "query": q, "detail": mode, "sources": by_source}

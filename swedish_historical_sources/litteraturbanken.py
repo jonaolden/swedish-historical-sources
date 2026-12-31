@@ -360,41 +360,24 @@ class LitteraturbankenMixin:
         modernized: Optional[bool] = None, proofread: Optional[bool] = None,
         include_modernized: bool = True, fragments: int = 3,
         exclude_cited: bool = False, topic: Optional[str] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Full-text search across Litteraturbanken works, with snippets.
-
-        This is the best first search for finding sources that mention a person,
-        place or phrase.  Returned snippets include the printed page label when
-        the API provides it, plus `page_url` (a direct link to that page in the
-        LB viewer) and `markdown_link` ready to paste into the final answer.
-        Use markdown_link/page_url for citations so readers can click straight to
-        the cited page.  Use work_ids='lb2389992' to search one work, or
-        authors='KellgrenJH' to restrict to works by that author.
-
-        Args:
-          q: search string (spaces are allowed).
-          limit: number of works to return (1-50).
-          offset: result offset for paging.
-          authors: optional authorid filter (single id or comma-separated).
-          about_authors: optional authorid filter for works about an author.
-          work_ids: optional lbworkid filter (single id or comma-separated).
-          prefix / suffix: allow prefix/suffix word matching.
-          word_form_only: restrict to the exact word form.
-          modernized / proofread: optional boolean flags.
-          include_modernized: include modernized spellings (default true).
-          fragments: snippets per work (1-20).
-          exclude_cited: when True, omit snippets whose page is already recorded
-             in the whole citation ledger (all chats) and omit works left with
-             no uncited snippets; scans extra API results to fill `limit`.
-             Useful after earlier searches to surface only new pages. Default False.
+        """Full-text search across Litteraturbanken works, with page snippets.
+        work_ids/authors/about_authors filter; fragments controls snippets per work (1-20).
+        Use detail='summary' for triage metadata; drill down with search(work_ids=..., detail='full')
+        or fetch_work(). exclude_cited skips recorded pages.
         """
         q = (q or "").strip()
         if not q:
             return {"ok": False, "error": "empty query"}
+        mode = self._resolve_detail(detail)
         limit = max(1, min(50, int(limit)))
         offset = max(0, int(offset))
+        frag_n = max(1, min(20, int(fragments)))
+        if mode == "summary" and not exclude_cited:
+            frag_n = max(frag_n, 10)
         base_params: Dict[str, Any] = {
-            "number_of_fragments": max(1, min(20, int(fragments))),
+            "number_of_fragments": frag_n,
             "include": DEFAULT_INCLUDE,
         }
         if authors:
@@ -538,6 +521,14 @@ class LitteraturbankenMixin:
             out["next_offset"] = raw_end if has_more else None
         if warning:
             out["warning"] = warning
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use search(q, work_ids='<work_id>', detail='full') or "
+                    "fetch_work('<work_id>') for relevant works."
+                ),
+            )
         return out
 
     async def query_string(
@@ -545,16 +536,9 @@ class LitteraturbankenMixin:
         offset: int = 0, include: Optional[str] = None,
         sort_field: Optional[str] = None, author_aggregation: bool = False,
     ) -> Dict[str, Any]:
-        """Elasticsearch query_string search for fuzzy/wildcard/proximity work.
-
-        Unlike search(), this forwards Lucene syntax.  It returns work metadata,
-        not snippets, so download the chosen work with fetch_work() and read it.
-        Examples:
-          Officerare~2          fuzzy (edit distance 2; catches OCR errors)
-          Fried*                wildcard/prefix
-          "Wier Vier"~3         terms within 3 positions
-          befattning AND officerare
-          name_for_index:Frans* field-scoped
+        """Elasticsearch query_string search for fuzzy, wildcard or proximity work.
+        Unlike search(), it returns metadata only (no snippets); download with fetch_work().
+        Supports Lucene syntax, e.g. 'Officerare~2', 'Fried*', '"Wier Vier"~3'.
         """
         q = (q or "").strip()
         if not q:
@@ -600,11 +584,8 @@ class LitteraturbankenMixin:
         limit: int = 25, offset: int = 0, date_field: str = "sort_date.plain",
         order: str = "asc", include: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Find works whose date is inside a year range (inclusive).
-
-        Uses a raw Elasticsearch range query on /query/{doc_types}.  This is
-        the reliable date filter; the old text_filter expression path is not.
-        Example: search_by_date(1780, 1800) gives works printed 1780-1800.
+        """Find works with dates inside a year range (inclusive).
+        Uses an Elasticsearch range query on /query/{doc_types}; e.g. (1780, 1800).
         """
         if int(year_from) > int(year_to):
             return {"ok": False, "error": "year_from must be <= year_to"}
@@ -674,12 +655,9 @@ class LitteraturbankenMixin:
         return {k: v for k, v in update.items() if v is not None}
 
     async def get_work_info(self, work_id: str) -> Dict[str, Any]:
-        """Bibliographic metadata, available formats and page information.
-
-        Returns every mediatype record for the work (usually etext, faksimil
-        and/or pdf), including whether an EPUB exists, export formats, page
-        count and faksimil image sizes.  Use fetch_work() for text and
-        get_page_image() for a facsimile page.
+        """Bibliographic metadata, formats and page info for one LB work.
+        Returns mediatype records, EPUB availability, page count and faksimil sizes.
+        Use fetch_work() for text and get_page_image() for a page.
         """
         work_id = (work_id or "").strip()
         if not work_id:
@@ -767,11 +745,8 @@ class LitteraturbankenMixin:
         after: Optional[str] = None, show_all: bool = False,
         include: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List catalogue works, optionally by/about an author.
-
-        Cursor pagination: keep the same filters and pass the returned `next`
-        value as `after` for the next page.  With author_id set, about_author
-        chooses works about that person instead of works written by them.
+        """List catalogue works, optionally by (author_id) or about (about_author) a person.
+        Use cursor pagination: pass the returned next value as after with same filters.
         """
         size = max(1, min(1000, int(size)))
         params: Dict[str, Any] = {
@@ -1030,15 +1005,9 @@ class LitteraturbankenMixin:
     async def fetch_work(
         self, work_id: str, prefer: str = "epub", refresh: bool = False,
     ) -> Dict[str, Any]:
-        """Download a whole work as text and cache it for reading/searching.
-
-        work_id: lbworkid, e.g. 'lb2389992'.
-        prefer:  'epub' (default; clean site OPDS route, spine-ordered with
-                 page anchors) or 'txt' (form-encoded API /download fallback).
-        refresh: re-download even if already cached.
-
-        Writes lb_cache/text/<work_id>-etext.txt (with [[page N]] markers when
-        available) so read_cached() and local_search() can use it immediately.
+        """Download and cache one work's text for read_cached()/local_search().
+        work_id: lbworkid (e.g. 'lb2389992'); prefer: 'epub' (default) or 'txt';
+        refresh: re-download. Writes cache text with [[page N]] markers when available.
         """
         work_id = (work_id or "").strip()
         if not work_id:
@@ -1196,11 +1165,8 @@ class LitteraturbankenMixin:
         page: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read a slice of cached text, optionally starting at a printed page.
-
-        Use offset + next_offset to paginate.  Pass page='22' or page='I' to
-        start at that [[page N]] marker instead.  current_page is the nearest
-        printed-page marker at or before the returned text.  The result also
-        includes page_url/markdown_link for opening that page in the LB viewer.
+        Paginate with offset/next_offset, or pass page='22'/'I' to start at that marker.
+        Includes current_page, page_url and markdown_link.
         """
         root = self._root()
         safe_wid = self._safe_id(work_id)
@@ -1244,15 +1210,9 @@ class LitteraturbankenMixin:
         max_edit: int = 2, fold: str = "diacritics", near: Optional[int] = None,
         context_chars: int = 180, max_hits: int = 40,
     ) -> Dict[str, Any]:
-        """Search cached texts offline: diacritic folding, fuzzy, proximity.
-
-        Needs no network.  `fold` is 'none', 'diacritics' (folds é/ü, keeps
-        å/ä/ö distinct) or 'aggressive' (also folds å/ä/ö).  `near` is an
-        optional character span for multi-word matches; None means adjacent.
-        Every hit includes char_offset and printed page so read_cached() can
-        retrieve the exact passage.  Each hit also carries page_url,
-        markdown_link and faksimil_url (when available); use markdown_link in
-        the final answer so citations open directly at the cited page.
+        """Search cached texts offline with diacritic folding, fuzzy and proximity matching.
+        fold: 'none', 'diacritics' or 'aggressive'; near is optional char span.
+        Hits include char_offset, printed page, page_url and markdown_link.
         """
         if fold not in ("none", "diacritics", "aggressive"):
             return {"ok": False, "error": "fold must be none, diacritics or aggressive"}
@@ -1366,22 +1326,10 @@ class LitteraturbankenMixin:
         self, work_id: str, page: Union[int, str], size: int = 4,
         return_base64: bool = True,
     ) -> Dict[str, Any]:
-        """Download one facsimile page as a JPEG for visual verification.
-
-        No PDF renderer is needed: the site's page image endpoint is fetched
-        directly.  `page` may be:
-          * an int: 1-based ordinal in the faksimil page list, or
-          * a string: the exact printed page label (e.g. 'I', '22', 'iv').
-        `size` is 1-5 (default 4; larger is clearer but more tokens/bytes).
-
-        By default return_base64=True: in OpenWebUI the data_uri is extracted
-        automatically and displayed as an image in the chat (the model sees
-        only [image], not the base64 text).  The result also includes
-        `image_markdown` for embedding the public image URL in a final answer,
-        and `page_url`/`markdown_link` for opening the page on Litteraturbanken.
-        When an image supports the answer, include image_markdown in the final
-        reply next to the citation.  Set return_base64=False only when you
-        explicitly do not want an image attached to the tool result.
+        """Download one Litteraturbanken facsimile page as JPEG for visual verification.
+        page: 1-based int ordinal or printed page label ('I', '22'); size: 1-5.
+        Returns inline data_uri (unless return_base64=False), image_markdown and page_url.
+        Verify quotations on the image before recording a citation.
         """
         work_id = (work_id or "").strip()
         if not work_id:
@@ -1606,14 +1554,8 @@ class LitteraturbankenMixin:
         external: bool = True,
     ) -> Dict[str, Any]:
         """Resolve a personal name across LB, Libris XL and Wikidata.
-
-        The fast local pass matches LB authority records (exact, partial, then
-        fuzzy edit distance <= 2) and returns birth/death dates, alternate
-        names, Wikidata id and SBL/SKBL/SoL/BLF links.  With external=True
-        (default) it also queries Libris XL and Wikidata concurrently and maps
-        Wikidata identifiers to SBL (P3217), SKBL (P4963), Litteraturbanken
-        (P5101), SELIBR/Libris (P906), Alvin (P6821), Riksarkivet NAD (P5324)
-        and K-samsök (P1260), plus deterministic Runeberg/SBL link-outs.
+        Returns candidates with dates, variants, Wikidata id and SBL/SKBL/LB/Alvin/NAD
+        links; external=True (default) also queries Libris XL and Wikidata.
         """
         name = (name or "").strip()
         if not name:

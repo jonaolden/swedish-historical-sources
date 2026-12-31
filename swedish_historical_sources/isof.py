@@ -188,20 +188,26 @@ class ISOFMixin:
         return {k: v for k, v in out.items() if v is not None}
 
     async def isof_search(
-        self, q: str, dataset: str = "placenames", parish: Optional[str] = None,
+        self, q: str = "", dataset: str = "placenames", parish: Optional[str] = None,
         limit: int = 10, offset: int = 0, exclude_cited: bool = False,
+        detail: Optional[str] = None, place_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Search ISOF's Ortnamnsregistret place names or Sägenkartan folklore.
-
-        `dataset='placenames'` (default) queries the place-name register
-        (~3.7M index cards) and enriches each hit with its basis/index cards
-        (evidence year, archive card text and direct card-image URLs).
-        `dataset='folklore'` (or 'sagenkartan') queries the folklore records
-        and returns full text, places with coordinates, year and links to
-        sagenkartan.isof.se.  `parish` filters placenames by parish name/id.
-        With exclude_cited=True already-recorded items (source='isof') are
-        skipped.  Both APIs are open JSON under CC BY.
+        """Search ISOF place-name index cards (dataset='placenames') or folklore.
+        placenames returns place metadata; use isof_search(place_id=<id>) to fetch cards.
+        folklore returns full texts; parish filters placenames; exclude_cited skips recorded items.
+        detail='summary' (default triage card) or 'full' (index cards / full texts).
         """
+        # Stage-2 targeted drill-down: fetch index cards for one chosen place_id
+        if place_id is not None and not (q or "").strip():
+            cards = await self._isof_place_cards(place_id, limit=max(8, int(limit)))
+            url = ISOF_ORTNAMN_SITE_URL + urllib.parse.quote(str(place_id), safe="")
+            out = {
+                "ok": True, "source": "isof", "dataset": "placenames",
+                "id": place_id, "work_id": f"placename:{place_id}",
+                "card_count": len(cards), "cards": cards,
+            }
+            out.update(self._make_link(url, f"Ortnamn {place_id}"))
+            return out
         q = (q or "").strip()
         if not q:
             return {"ok": False, "source": "isof", "error": "empty query"}
@@ -211,6 +217,7 @@ class ISOFMixin:
         except Exception:
             return {"ok": False, "source": "isof",
                     "error": "limit and offset must be integers"}
+        mode = self._resolve_detail(detail)
         ds = (dataset or "placenames").strip().lower()
         cited = self._cited_index() if exclude_cited else None
         cited_n = len((cited.get("generic_keys") or {}).get("isof") or ()) if cited else 0
@@ -251,7 +258,7 @@ class ISOFMixin:
                 if len(normalized) >= limit:
                     continue
                 normalized.append(item)
-            if normalized:
+            if normalized and mode == "full":
                 cards_list = await asyncio.gather(
                     *(self._isof_place_cards(item.get("id")) for item in normalized),
                     return_exceptions=True,
@@ -279,6 +286,14 @@ class ISOFMixin:
             if cited is not None:
                 out["exclude_cited"] = True
                 out["excluded_cited"] = excluded
+            if mode == "summary":
+                return self._compact_response(
+                    out,
+                    drill_down_hint=(
+                        "Use isof_search(place_id=<id>) to fetch scanned index "
+                        "cards for a relevant place."
+                    ),
+                )
             return out
 
         if ds in ("folklore", "sagenkartan", "sägner", "sagner", "sagen"):
@@ -343,6 +358,11 @@ class ISOFMixin:
             if cited is not None:
                 out["exclude_cited"] = True
                 out["excluded_cited"] = excluded
+            if mode == "summary":
+                return self._compact_response(
+                    out,
+                    drill_down_hint="Re-run with detail='full' to read full folklore texts.",
+                )
             return out
 
         return {"ok": False, "source": "isof",

@@ -143,6 +143,9 @@ class CitationMixin:
                 "isof": set(),
                 "ksamsok": set(),
                 "riksdagen": set(),
+                "manuscripta": set(),
+                "runeberg": set(),
+                "registers": set(),
             },
             "entries": 0,
         }
@@ -305,24 +308,9 @@ class CitationMixin:
         status: str = "cited", topic: Optional[str] = None,
         reference_code: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Persist a verified quotation from any supported source.
-
-        `source` is 'litteraturbanken' (default), 'kb', 'riksarkivet', or a
-        newer source such as 'ksamsok', 'isof', 'riksdagen', 'sprakbanken' or
-        'alvin'.  `work_id` is the source-specific id: LB lbworkid, KB package
-        id (e.g. dark-6950142), Riksarkivet record/canvas id, or another
-        source's persistent id.  Pass `source_url` from a result's page_url
-        (optionally `title` and `page`) so the citation is clickable.  Write
-        only after reading the passage or inspecting the page image; set
-        verified_against to the image path when visually checked.
-
-        `status='dismissed'` records a known false-positive/namesake page: it
-        is skipped by future exclude_cited searches (just like cited pages)
-        but omitted from list_citations()/export_citations() bibliographies.
-        `topic` scopes exclude_cited when desired, and `reference_code` stores
-        Riksarkivet Källhänvisning, Alvin URN:NBN, K-samsök URI or Riksdagen
-        dok_id.  Duplicate (source, work_id, page, quote, status) records are
-        not appended twice.
+        """Persist a verified quotation from any supported source in citations.jsonl.
+        Pass source, work_id, quote, page/source_url/title; status='dismissed' marks a
+        known false positive; topic scopes exclude_cited. Record only after verification.
         """
         source = (source or "litteraturbanken").strip().lower()
         status = (status or "cited").strip().lower()
@@ -403,14 +391,9 @@ class CitationMixin:
         self, work_id: Optional[str] = None, limit: int = 50,
         source: Optional[str] = None, status: Optional[str] = "cited",
     ) -> Dict[str, Any]:
-        """Read back the citation ledger, optionally filtered to one work/source.
-
-        `source` filters to a source tag; old entries without a source tag are
-        treated as Litteraturbanken.  `status` defaults to 'cited' so dismissed
-        false-positive pages stay out of bibliographies; pass status='all' (or
-        None) to include dismissed entries, or status='dismissed' for only
-        those.  LB entries missing page_url/markdown_link are enriched when
-        possible.
+        """Read the citation ledger, optionally filtered by source or work_id.
+        status='cited' (default) omits dismissed false positives; 'all' or 'dismissed'
+        selects accordingly. Returns ledger entries with links and reference codes.
         """
         path = os.path.join(self._root(), "citations.jsonl")
         if not os.path.exists(path):
@@ -508,7 +491,7 @@ class CitationMixin:
         if fmt == "csl":
             items = [{
                 "id": f"{r['source']}:{r.get('work_id')}:{i}",
-                "type": "manuscript" if r["source"] in ("riksarkivet", "alvin") else "document",
+                "type": "manuscript" if r["source"] in ("riksarkivet", "alvin", "manuscripta") else "document",
                 "title": r.get("work_title") or r.get("work_id"),
                 "page": r.get("page"),
                 "URL": r.get("page_url"),

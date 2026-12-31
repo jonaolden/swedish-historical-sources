@@ -34,6 +34,9 @@ MODULE_ORDER = [
     "isof.py",
     "riksdagen.py",
     "sprakbanken.py",
+    "registers.py",
+    "manuscripts.py",
+    "runeberg.py",
     "tools.py",
 ]
 

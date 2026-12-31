@@ -48,11 +48,13 @@ class ModularBundleTests(unittest.TestCase):
             if not name.startswith("_") and callable(getattr(bundle_tools, name))
         )
         self.assertEqual(package_public, bundle_public)
-        self.assertEqual(len(bundle_public), 29)
+        self.assertEqual(len(bundle_public), 33)
         for new_method in (
             "ra_get_page_text", "export_citations", "search_all",
             "ksamsok_search", "isof_search", "riksdagen_search",
             "lexicon_lookup", "fetch_scan_image",
+            "registers_search", "manuscripta_search",
+            "alvin_get_record", "runeberg_search",
         ):
             self.assertIn(new_method, bundle_public)
         for name in bundle_public:

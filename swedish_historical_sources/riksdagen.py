@@ -98,17 +98,11 @@ class RiksdagenMixin:
         limit: int = 10, offset: int = 0, exclude_cited: bool = False,
         dok_id: Optional[str] = None, include_text: bool = False,
         from_year: Optional[int] = None, to_year: Optional[int] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search Riksdagen's open data (protocols, motions, propositions, SOU).
-
-        `q` is the full-text search term; optional `doktyp` filters document
-        type ('prot', 'mot', 'prop', 'sou', 'sfs', ...), and `from_date` /
-        `to_date` accept YYYY or YYYY-MM-DD.  Results carry work_id=dok_id,
-        title, reference_code (beteckning/rm), date, snippet and page_url.
-        With include_text=True the plain-text document is fetched for each
-        returned hit (text_preview).  Pass only `dok_id` to read one document's
-        plain text directly.  With exclude_cited=True documents already in
-        citations.jsonl (source='riksdagen') are skipped.
+        """Search Riksdagen open data (protocols, motions, propositions, SOU).
+        q is full text; doktyp/from_date/to_date filter; include_text adds previews.
+        Pass dok_id alone to read one document's text; detail='summary' triages hits.
         """
         if dok_id and not (q or "").strip():
             res = await self._riksdagen_fetch_text(str(dok_id).strip())
@@ -127,6 +121,7 @@ class RiksdagenMixin:
         except Exception:
             return {"ok": False, "source": "riksdagen",
                     "error": "limit and offset must be integers"}
+        mode = self._resolve_detail(detail)
         cited = self._cited_index() if exclude_cited else None
         fetch_n = limit
         if cited is not None:
@@ -213,4 +208,12 @@ class RiksdagenMixin:
         if cited is not None:
             out["exclude_cited"] = True
             out["excluded_cited"] = excluded
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use riksdagen_search(dok_id='<dok_id>') to read the full "
+                    "plain text."
+                ),
+            )
         return out

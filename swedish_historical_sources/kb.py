@@ -38,6 +38,15 @@ KB_GENRE_ALIASES = {
     "poster": "Affischer",
     "posters": "Affischer",
 }
+KB_RIKSDAGSTRYCK_URL = "https://riksdagstryck.kb.se"
+KB_RIKSDAG_ESTATES = {
+    "adel": "Ridderskapet och Adeln",
+    "prast": "Prästeståndet",
+    "borgare": "Borgareståndet",
+    "bonde": "Bondeståndet",
+    "forsta_kammaren": "Första kammaren",
+    "andra_kammaren": "Andra kammaren",
+}
 
 
 class KBMixin:
@@ -241,53 +250,30 @@ class KBMixin:
         sort: str = "relevance", limit: int = 10, offset: int = 0,
         snippets: int = 5, exclude_cited: bool = False,
         expand_spelling: bool = False, topic: Optional[str] = None,
+        preset: Optional[str] = None, detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search KB Digitalt / data.kb.se (digitized literature, newspapers, collections).
-
-        This is the KB source in this tool (source='kb').  One API covers KB's
-        digitized collections (early printed books, fiction, manuscripts, maps,
-        portraits, posters, photographs, official publications) and digitized
-        Swedish newspapers.  Use `level='page'` (default) to find mentions with
-        OCR snippets and a direct link to the cited page; use `level='work'` to
-        find whole works/objects by metadata (useful for images, maps, etc.).
-        For a known package use kb_search_content() and kb_get_page_image().
-
-        Coverage: the open API contains digitized newspapers 1645-1876.
-        Newspapers 1877 to about 1926 are searchable/viewable page by page on
-        tidningar.kb.se but are not in this open API; younger material is
-        restricted.  Later-date newspaper searches include a tidningar search
-        URL in the result.  OCR of historical print contains errors; verify
-        quotations on the page image before recording a citation.
-
-        Args:
-          q: query string; KB supports AND/OR/NOT, "exact phrase" and
-             wildcards where indexed.  Try historical spelling variants.
-          level: 'page' (default, page-level full text + snippets) or 'work'
-             (package-level works/objects, e.g. portraits/photos/maps).
-          media: optional genre filter, e.g. 'Dagstidningar', 'Skönlitteratur',
-             'Handskrifter', 'Porträtt', 'Kartor', 'Teckningar', 'Affischer';
-             aliases like 'newspapers', 'literature', 'manuscripts', 'portraits'
-             are accepted.
-          publication: optional exact newspaper/periodical title filter, e.g.
-             'Stockholms Posten (Online)'.
-          field: optional metadata field: title, contribution, or subject.
-          from_date / to_date: year or ISO date; YYYY becomes YYYY-01-01 /
-             YYYY-12-31.
-          sort: relevance, date_asc, date_desc, title_asc, title_desc, random.
-          limit: 1-50 results; offset for paging; snippets: fragments per page
-             (1-10).
-          exclude_cited: when True (with level='page'), omit page results whose
-             page is already recorded in the whole citation ledger (all chats);
-             scans extra API results to fill `limit`. Use after earlier searches
-             to surface only new pages. Default False. Work-level search returns
-             packages, not pages, and is not page-filtered.
-        Every result carries source='kb', package_id, page_url/markdown_link
-        (direct to the cited page), image_url and OCR snippets.
+        """Search KB Digitalt (literature, newspapers, collections; source='kb').
+        level='page' finds OCR mentions; 'work' finds whole publications/objects.
+        media/publication/field/from_date/to_date/sort/preset filter; snippets 1-10;
+        detail='summary' returns triage metadata, 'full' adds OCR snippets.
         """
         q = (q or "").strip()
         if not q:
             return {"ok": False, "source": "kb", "error": "empty query"}
+        mode = self._resolve_detail(detail)
         search_q, expanded_query = self._expand_query_for_search(q, expand_spelling)
+        preset_key = (preset or "").strip().lower()
+        is_riksdagstryck = preset_key == "riksdagstryck" or preset_key.startswith("riksdagstryck:")
+        if is_riksdagstryck:
+            estate_part = preset_key.split(":", 1)[1].strip() if ":" in preset_key else ""
+            estate_phrase = KB_RIKSDAG_ESTATES.get(estate_part)
+            search_q = f'({search_q}) AND "riksdagstryck"'
+            if estate_phrase:
+                search_q += f' AND "{estate_phrase}"'
+            if from_date is None:
+                from_date = "1521"
+            if to_date is None:
+                to_date = "1899"
         level = (level or "page").strip().lower()
         if level not in ("page", "work"):
             return {"ok": False, "source": "kb",
@@ -303,6 +289,8 @@ class KBMixin:
         except Exception:
             return {"ok": False, "source": "kb",
                     "error": "limit, offset and snippets must be integers"}
+        if mode == "summary":
+            snips = 1
         genre = None
         if media:
             media_s = str(media).strip()
@@ -463,17 +451,25 @@ class KBMixin:
                 tparams["to"] = to_d
             out["tidningar_search_url"] = (KB_TIDNINGAR_URL + "/search?"
                                            + urllib.parse.urlencode(tparams))
+        if is_riksdagstryck:
+            out["preset"] = preset_key
+            out["riksdagstryck_search_url"] = (
+                KB_RIKSDAGSTRYCK_URL + "/?q=" + urllib.parse.quote(q)
+            )
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use kb_search_content('<package_id>', q) for exact matches or "
+                    "kb_get_page_image('<package_id>', page)."
+                ),
+            )
         return out
 
     async def kb_search_content(self, package_id: str, q: str) -> Dict[str, Any]:
-        """Search inside one digitized KB work/issue (IIIF Content Search).
-
-        Use after a kb_search hit to locate exact OCR matches with surrounding
-        context and highlight coordinates (source='kb').  `package_id` is the
-        KB package id (e.g. 'dark-6950142'); `q` is the word or phrase.
-        Returns matches with match/context, xywh coordinates, image service id,
-        and page_url/markdown_link to the page.  This endpoint returns matches
-        only, not the full page text; inspect the page with kb_get_page_image().
+        """Search inside one digitized KB package with IIIF Content Search.
+        Use after kb_search: pass package_id and q; returns exact matches, context,
+        xywh crop coordinates and page links. Inspect pages with kb_get_page_image().
         """
         package_id = (package_id or "").strip()
         q = (q or "").strip()
@@ -573,21 +569,10 @@ class KBMixin:
         region: Optional[str] = None,
         padding: int = 120,
     ) -> Dict[str, Any]:
-        """Download one page image from KB Digitalt as JPEG (source='kb').
-
-        `package_id` is the KB package id from kb_search results (e.g.
-        'dark-6950142'); `page` is the 1-based page ordinal in the package
-        (use the `page` field from a hit, not a printed page label).  `part` is
-        normally 1 and is used in the viewer link.  `width` is 200-2000 px.
-        `image_service_id` can override package lookup if already known.
-        `region` crops with the IIIF Image API: pass the xywh string from
-        kb_search_content() (e.g. '100,200,300,50'), or a bracketed string
-        '[ulx,uly,lrx,lry]'; `padding` adds pixels of context around the region.
-
-        By default return_base64=True returns a data_uri that Open WebUI
-        displays as an image in chat; the result also includes image_url,
-        image_markdown (embed in the final answer) and page_url/markdown_link.
-        Verify OCR text on this image before recording a citation.
+        """Download one KB Digitalt page image as JPEG (source='kb').
+        package_id + 1-based page ordinal (or image_service_id); width 200-2000;
+        region: xywh from kb_search_content() or '[ulx,uly,lrx,lry]'.
+        Returns inline data_uri, image_markdown and page_url; verify OCR on the image.
         """
         package_id = (package_id or "").strip()
         if not package_id and not image_service_id:

@@ -82,6 +82,7 @@ try:
         ra_min_interval_s: float = 1.05
         default_min_interval_s: float = 0.20
         max_retries: int = 2
+        default_search_detail: str = "full"
 except Exception:  # pydantic not available
     class Valves:  # type: ignore
         base_url = "https://red.litteraturbanken.se/api"
@@ -93,6 +94,7 @@ except Exception:  # pydantic not available
         ra_min_interval_s = 1.05
         default_min_interval_s = 0.20
         max_retries = 2
+        default_search_detail = "full"
 
 
 # Pre-1906 Swedish orthographic variants for historical search expansion.
@@ -109,6 +111,104 @@ _SWE_ORTHO_RULES: List[Tuple[str, str]] = [
 
 class CommonMixin:
     """Shared HTTP, cache-path and text/link helpers used by all sources."""
+
+    _SUMMARY_ITEM_KEYS = (
+        "source", "dataset", "work_key", "work_id", "package_id", "id", "dok_id",
+        "title", "author", "author_id", "publication", "year", "year_from",
+        "year_to", "date", "from_time", "to_time", "place", "parish", "county",
+        "item_type", "document_type", "repository", "shelfmark", "resource",
+        "baseform", "reference_code", "match_count", "matched_pages",
+        "page", "pages", "iiif_manifest", "page_url", "site_url",
+    )
+
+    def _resolve_detail(
+        self, detail: Optional[str], default: Optional[str] = None,
+    ) -> str:
+        raw = detail if detail is not None else (
+            default if default is not None
+            else getattr(self.valves, "default_search_detail", "full")
+        )
+        mode = str(raw or "full").strip().lower()
+        if mode in ("compact", "meta", "metadata", "brief", "triage"):
+            return "summary"
+        return "summary" if mode == "summary" else "full"
+
+    @classmethod
+    def _compact_item(cls, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Reduce a normalized hit to high-signal triage metadata."""
+        if not isinstance(item, dict):
+            return item
+        out: Dict[str, Any] = {}
+        for k in cls._SUMMARY_ITEM_KEYS:
+            v = item.get(k)
+            if v is not None and v != "" and v != []:
+                out[k] = v
+
+        # Keep only one URL during triage (prefer page_url over site_url)
+        if "page_url" in out and "site_url" in out:
+            out.pop("site_url", None)
+
+        # Collapse RA archive hierarchy into a compact breadcrumb
+        if isinstance(item.get("archive"), list) and item["archive"]:
+            out["archive"] = " / ".join(str(x) for x in item["archive"][:3])
+
+        # Derive match_count and matched_pages from snippets without keeping snippet text
+        snippets = item.get("snippets")
+        if isinstance(snippets, list) and snippets:
+            if "match_count" not in out:
+                out["match_count"] = int(item.get("snippet_count") or len(snippets))
+            if "matched_pages" not in out:
+                pages: List[str] = []
+                for sn in snippets:
+                    if not isinstance(sn, dict):
+                        continue
+                    if sn.get("page") is not None:
+                        p = str(sn["page"])
+                        if p not in pages:
+                            pages.append(p)
+                    for p_obj in sn.get("pages") or []:
+                        if isinstance(p_obj, dict) and p_obj.get("id"):
+                            pid = str(p_obj["id"])
+                            if pid not in pages:
+                                pages.append(pid)
+                if pages:
+                    out["matched_pages"] = pages[:10]
+        elif item.get("snippet_count") is not None and "match_count" not in out:
+            out["match_count"] = item["snippet_count"]
+
+        # Keep a short gloss for Karp dictionary entries (unusable without a definition)
+        if item.get("lexicon") and item.get("definition"):
+            defn = str(item["definition"])
+            out["definition"] = defn[:140] + ("…" if len(defn) > 140 else "")
+
+        return out
+
+    @classmethod
+    def _compact_response(
+        cls, payload: Dict[str, Any], drill_down_hint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Strip verbose boilerplate and compact results for Stage-1 triage."""
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return payload
+        out = dict(payload)
+        out["detail"] = "summary"
+        if isinstance(out.get("results"), list):
+            out["results"] = [cls._compact_item(x) for x in out["results"]]
+        for drop_key in (
+            "note", "newspaper_coverage_note", "search_url",
+            "available_datasets", "available_works", "resources",
+        ):
+            out.pop(drop_key, None)
+        # Korp: replace 40-60 item corpora list with count + non-zero corpus_hits
+        if isinstance(out.get("corpora"), list):
+            out["corpora_count"] = len(out.pop("corpora"))
+        if isinstance(out.get("corpus_hits"), dict):
+            out["corpus_hits"] = {
+                k: v for k, v in out["corpus_hits"].items() if v
+            }
+        if drill_down_hint:
+            out["next_step"] = drill_down_hint
+        return out
 
     # plumbing
     def _root(self) -> str:
@@ -402,6 +502,8 @@ class CommonMixin:
         "litteraturbanken.se",
         "kulturarvsdata.se",
         "isof.se",
+        "manuscripta.se",
+        "alvin-portal.org",
     )
 
     @classmethod
@@ -432,18 +534,10 @@ class CommonMixin:
     async def fetch_scan_image(
         self, url: str, alt: Optional[str] = None, return_base64: bool = True,
     ) -> Dict[str, Any]:
-        """Download a public scan/image URL from an allowlisted heritage host.
-
-        Use this for page scans and facsimiles outside the LB/KB/Riksarkivet
-        helpers, e.g. Internet Archive page JPEGs, Projekt Runeberg facsimiles,
-        or public IIIF images on kb.se/riksarkivet.se.  The URL host must end
-        with archive.org, archivelab.org, runeberg.org, kb.se,
-        riksarkivet.se, litteraturbanken.se, kulturarvsdata.se or isof.se.
-
-        By default the image is returned inline via data_uri and cached under
-        the image cache; image_markdown can be embedded in the final reply.
-        Do NOT pass image_url to display_file.  Verify quotations against the
-        image before recording a citation.
+        """Download an allowlisted public scan/image URL and return it inline.
+        Hosts: archive.org, runeberg.org, kb.se, riksarkivet.se, litteraturbanken.se,
+        kulturarvsdata.se, isof.se, manuscripta.se, alvin-portal.org. Inline data_uri
+        is already attached; embed image_markdown and verify quotations on it.
         """
         url = (url or "").strip()
         if not url:

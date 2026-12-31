@@ -80,18 +80,11 @@ class KSamsokMixin:
         has_image: bool = False, bbox_wgs84: Optional[str] = None,
         limit: int = 10, offset: int = 0, exclude_cited: bool = False,
         object_id: Optional[str] = None, relation: Optional[str] = None,
+        detail: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search K-samsök / SOCH for museum objects, photos, buildings and sites.
-
-        `q` is free text (CQL text match); optional `place`, `item_type`,
-        `has_image=True` and `bbox_wgs84` ('minLon minLat maxLon maxLat')
-        narrow the search.  `limit` is 1-500 and `offset` skips records.
-        Results carry work_id = persistent kulturarvsdata.se URI, title,
-        description/snippet, thumbnail_url/image_url, license, page_url and
-        markdown_link.  With exclude_cited=True records already recorded in
-        citations.jsonl (source='ksamsok') are skipped.  Pass `object_id` to
-        look up relations (e.g. relation='isVisualizedBy' linked photographs
-        or sameAs references) instead of searching.
+        """Search K-samsök / SOCH museum objects, photos, buildings and sites.
+        q is free text; filters: place, item_type, has_image, bbox_wgs84, limit/offset.
+        Pass object_id to fetch relations instead of searching. detail='summary'|'full'.
         """
         if object_id:
             params: Dict[str, Any] = {
@@ -118,6 +111,7 @@ class KSamsokMixin:
         q = (q or "").strip()
         if not q:
             return {"ok": False, "source": "ksamsok", "error": "q or object_id is required"}
+        mode = self._resolve_detail(detail)
         try:
             limit = max(1, min(500, int(limit)))
             offset = max(0, int(offset))
@@ -192,4 +186,12 @@ class KSamsokMixin:
         if cited is not None:
             out["exclude_cited"] = True
             out["excluded_cited"] = excluded
+        if mode == "summary":
+            return self._compact_response(
+                out,
+                drill_down_hint=(
+                    "Use ksamsok_search('', object_id='<work_id>') for relations "
+                    "or open page_url for the full record."
+                ),
+            )
         return out
